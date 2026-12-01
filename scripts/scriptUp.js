@@ -151,6 +151,31 @@ const HEADER_UPDATES = [
     ],
   },
   {
+    processId: "MR/R/002A",
+    description:
+      "Settings — MACHINE NAME / PART NO / PART NAME / OPT NO / PROGRAM NO at the front (from the Production Report, read-only)",
+    headers: [
+      { headerName: "MACHINE NAME", index: 0, processType: "value" },
+      { headerName: "PART NO", afterHeader: "MACHINE NAME", processType: "value" },
+      { headerName: "PART NAME", afterHeader: "PART NO", processType: "value" },
+      { headerName: "OPT NO", afterHeader: "PART NAME", processType: "value" },
+      { headerName: "PROGRAM NO", afterHeader: "OPT NO", processType: "value" },
+    ],
+  },
+  {
+    processId: "MR/R/003A",
+    description:
+      "Rework Report — DATE / SHIFT / MACHINE NAME / START TIME / END TIME / OPERATED BY at the front (read-only)",
+    headers: [
+      { headerName: "DATE", index: 0, processType: "date" },
+      { headerName: "SHIFT", afterHeader: "DATE", processType: "value" },
+      { headerName: "MACHINE NAME", afterHeader: "SHIFT", processType: "value" },
+      { headerName: "START TIME", afterHeader: "MACHINE NAME", processType: "value" },
+      { headerName: "END TIME", afterHeader: "START TIME", processType: "value" },
+      { headerName: "OPERATED BY", afterHeader: "END TIME", processType: "value" },
+    ],
+  },
+  {
     processId: "MR/R/006",
     description: "Dispatch — TYPE after PART-NAME (Products dropdown linked to PART-NO / PART-NAME)",
     headers: [
@@ -300,6 +325,11 @@ const HEADER_REMOVALS = [
     processId: "MR/R/006",
     description: "Dispatch — remove DISPATCH and DESCRIPTION",
     headers: ["DISPATCH", "DESCRIPTION"],
+  },
+  {
+    processId: "MR/R/003A",
+    description: "Rework Report — remove ACTION PLAN (its Action Plan entries are removed after the inserts)",
+    headers: ["ACTION PLAN"],
   },
 ];
 
@@ -808,6 +838,136 @@ async function backfillActionIdentity() {
   );
 }
 
+/**
+ * Write { KEY: { value, process } } into a row's items for the keys present in headerSet.
+ * Missing cells are inserted at their position in `keys` (front columns). Returns true if changed.
+ */
+function writeIdentityCells(row, headerSet, keys, values) {
+  const norm = (k) => String(k || "").trim().toUpperCase();
+  let changed = false;
+  keys.forEach((key, order) => {
+    if (!headerSet.has(key)) return;
+    const { value = "", process = "value" } = values[key] || {};
+    let item = (row.items || []).find((i) => norm(i.key) === key);
+    if (!item) {
+      item = { key, value: "", process };
+      row.items.splice(Math.min(order, row.items.length), 0, item);
+      changed = true;
+    }
+    if (String(item.value ?? "") !== String(value) || item.process !== process) {
+      item.value = value;
+      item.process = process;
+      changed = true;
+    }
+  });
+  return changed;
+}
+
+/** Settings: copy MACHINE NAME / PART NO / PART NAME / OPT NO (← OPT. NAME) / PROGRAM NO from the report row. */
+async function backfillSettingsIdentity() {
+  const settings = await Process.findOne({ processId: "MR/R/002A" });
+  const report = await Process.findOne({ processId: "MR/R/002" }).lean();
+  if (!settings || !report) return;
+  const norm = (k) => String(k || "").trim().toUpperCase();
+  const KEYS = ["MACHINE NAME", "PART NO", "PART NAME", "OPT NO", "PROGRAM NO"];
+  const SOURCE = { "OPT NO": "OPT. NAME" };
+  const headerSet = new Set((settings.headers || []).map(norm));
+  if (!KEYS.some((k) => headerSet.has(k))) return;
+  console.log("\n→ MR/R/002A Settings — fill MACHINE / PART / OPT NO / PROGRAM NO from Production Report");
+  const reportById = new Map((report.data || []).map((r) => [String(r._id), r]));
+  let updated = 0;
+  let orphans = 0;
+  for (const row of settings.data || []) {
+    const parent = reportById.get(String(row.rowDataId));
+    if (!parent) {
+      orphans += 1;
+      continue;
+    }
+    const values = Object.fromEntries(
+      KEYS.map((key) => {
+        const v = (parent.items || []).find((i) => norm(i.key) === (SOURCE[key] || key))?.value;
+        return [key, { value: v == null ? "" : String(v), process: "value" }];
+      }),
+    );
+    if (writeIdentityCells(row, headerSet, KEYS, values)) updated += 1;
+  }
+  if (updated) {
+    settings.markModified("data");
+    await settings.save();
+  }
+  console.log(
+    `  updated ${updated} row(s)` + (orphans ? `; ${orphans} row(s) have no matching Production Report row` : ""),
+  );
+}
+
+/**
+ * Rework Report: DATE / SHIFT / MACHINE NAME / OPERATED BY from the Rejection row (rework.rowDataId),
+ * START / END TIME from that rejection's Production Report row (same rowDataId).
+ */
+async function backfillReworkIdentity() {
+  const rework = await Process.findOne({ processId: "MR/R/003A" });
+  const rejection = await Process.findOne({ processId: "MR/R/003" }).lean();
+  const report = await Process.findOne({ processId: "MR/R/002" }).lean();
+  if (!rework || !rejection || !report) return;
+  const norm = (k) => String(k || "").trim().toUpperCase();
+  const KEYS = ["DATE", "SHIFT", "MACHINE NAME", "START TIME", "END TIME", "OPERATED BY"];
+  const FROM_REPORT = new Set(["START TIME", "END TIME"]);
+  const headerSet = new Set((rework.headers || []).map(norm));
+  if (!KEYS.some((k) => headerSet.has(k))) return;
+  console.log("\n→ MR/R/003A Rework Report — fill DATE / SHIFT / MACHINE / TIMES / OPERATOR from Rejection + Production Report");
+  const rejectionById = new Map((rejection.data || []).map((r) => [String(r._id), r]));
+  const reportByRowDataId = new Map(
+    (report.data || []).filter((r) => r.rowDataId).map((r) => [String(r.rowDataId), r]),
+  );
+  let updated = 0;
+  let orphans = 0;
+  let noReport = 0;
+  for (const row of rework.data || []) {
+    const rj = rejectionById.get(String(row.rowDataId));
+    if (!rj) {
+      orphans += 1;
+      continue;
+    }
+    const rp = rj.rowDataId ? reportByRowDataId.get(String(rj.rowDataId)) : null;
+    if (!rp) noReport += 1;
+    const values = Object.fromEntries(
+      KEYS.map((key) => {
+        const src = FROM_REPORT.has(key) ? rp?.items : rj.items;
+        const hit = (src || []).find((i) => norm(i.key) === key);
+        const process = key === "DATE" && hit?.process === "date" ? "date" : "value";
+        return [key, { value: hit?.value == null ? "" : String(hit.value), process }];
+      }),
+    );
+    if (writeIdentityCells(row, headerSet, KEYS, values)) updated += 1;
+  }
+  if (updated) {
+    rework.markModified("data");
+    await rework.save();
+  }
+  console.log(
+    `  updated ${updated} row(s)` +
+      (orphans ? `; ${orphans} row(s) have no matching Rejection row` : "") +
+      (noReport ? `; ${noReport} row(s) have no Production Report (START / END TIME left blank)` : ""),
+  );
+}
+
+/** ACTION PLAN was removed from the Rework Report — delete the Action Plan (QA/R/007A) rows opened from it. */
+async function removeReworkActionPlans() {
+  const rework = await Process.findOne({ processId: "MR/R/003A" }).lean();
+  const actionPlan = await Process.findOne({ processId: "QA/R/007A" });
+  if (!rework || !actionPlan) return;
+  const reworkIds = new Set((rework.data || []).map((r) => String(r._id)));
+  const before = (actionPlan.data || []).length;
+  actionPlan.data = (actionPlan.data || []).filter((r) => !reworkIds.has(String(r.rowDataId)));
+  const removed = before - actionPlan.data.length;
+  console.log("\n→ QA/R/007A Action Plan — remove entries that belonged to Rework Report rows");
+  if (removed) {
+    actionPlan.markModified("data");
+    await actionPlan.save();
+  }
+  console.log(`  removed ${removed} row(s)`);
+}
+
 /** Break Hour: copy DATE … PROGRAM NO from each row's parent Production Report row. */
 async function backfillBreakIdentity() {
   const breakProcess = await Process.findOne({ processId: "MR/R/002B" });
@@ -1010,6 +1170,9 @@ async function main() {
   await backfillBreakIdentity();
   await backfillRejectionMachine();
   await backfillActionIdentity();
+  await backfillSettingsIdentity();
+  await backfillReworkIdentity();
+  await removeReworkActionPlans();
 
   // Stock Data formula backfill (idempotent — safe after header insert or re-run)
   {

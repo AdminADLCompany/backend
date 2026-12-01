@@ -411,6 +411,106 @@ const syncActionIdentityFromRejection = async (rejectionRowId, rejectItems) => {
 
 exports.ACTION_IDENTITY_FIELDS = ACTION_IDENTITY_FIELDS;
 
+// ---- Settings (MR/R/002A) identity columns ← parent Production Report row (read-only) ----
+// Settings rows link to the report row by rowDataId = report row _id (the SETTING button).
+const SETTINGS_IDENTITY_FIELDS = ["MACHINE NAME", "PART NO", "PART NAME", "OPT NO", "PROGRAM NO"];
+/** Settings column → Production Report column it is copied from (when the names differ). */
+const SETTINGS_SOURCE_KEYS = { "OPT NO": "OPT. NAME" };
+
+const settingsIdentityFromReport = (reportItems = []) =>
+  Object.fromEntries(
+    SETTINGS_IDENTITY_FIELDS.map((key) => {
+      const src = SETTINGS_SOURCE_KEYS[key] || key;
+      const hit = (reportItems || []).find((i) => normKeyUpper(i.key) === src);
+      return [key, { value: hit?.value == null ? "" : String(hit.value), process: "value" }];
+    }),
+  );
+
+/** Fill the identity columns of a Settings row from its Production Report row. */
+const applySettingsIdentity = async (process, items, productionRowId) => {
+  if (!productionRowId) return;
+  const report = await Process.findOne({ processId: "MR/R/002" }).select("data").lean();
+  const reportRow = report?.data?.find((r) => String(r._id) === String(productionRowId));
+  if (!reportRow) return;
+  writeParentFields(items, process.headers, SETTINGS_IDENTITY_FIELDS, settingsIdentityFromReport(reportRow.items));
+};
+
+/** After a Production Report row is saved, push its identity values to its Settings row(s). */
+const syncSettingsIdentityFromReport = async (reportRowId, reportItems) => {
+  const settingsProcess = await Process.findOne({ processId: "MR/R/002A" });
+  if (!settingsProcess) return;
+  const values = settingsIdentityFromReport(reportItems);
+  let changed = false;
+  for (const r of settingsProcess.data || []) {
+    if (String(r.rowDataId) !== String(reportRowId)) continue;
+    if (writeParentFields(r.items, settingsProcess.headers, SETTINGS_IDENTITY_FIELDS, values)) changed = true;
+  }
+  if (changed) {
+    settingsProcess.markModified("data");
+    await settingsProcess.save();
+  }
+};
+
+exports.SETTINGS_IDENTITY_FIELDS = SETTINGS_IDENTITY_FIELDS;
+
+// ---- Rework Report (MR/R/003A) identity columns (read-only) ----
+// Rework row.rowDataId = Rejection row _id; Rejection row.rowDataId = Production Report row.rowDataId.
+// DATE / SHIFT / MACHINE NAME / OPERATED BY come from the Rejection row, START / END TIME from the report.
+const REWORK_IDENTITY_FIELDS = ["DATE", "SHIFT", "MACHINE NAME", "START TIME", "END TIME", "OPERATED BY"];
+const REWORK_FROM_REPORT = new Set(["START TIME", "END TIME"]);
+
+const reworkIdentity = (rejectItems = [], reportItems = []) =>
+  Object.fromEntries(
+    REWORK_IDENTITY_FIELDS.map((key) => {
+      const source = REWORK_FROM_REPORT.has(key) ? reportItems : rejectItems;
+      const hit = (source || []).find((i) => normKeyUpper(i.key) === key);
+      const process = key === "DATE" && hit?.process === "date" ? "date" : "value";
+      return [key, { value: hit?.value == null ? "" : String(hit.value), process }];
+    }),
+  );
+
+/** Production Report row a Rejection row was created from (null for hand-added rejection rows). */
+const findReportRowForRejection = async (rejectionRow) => {
+  if (!rejectionRow?.rowDataId) return null;
+  const report = await Process.findOne({ processId: "MR/R/002" }).select("data").lean();
+  return report?.data?.find((r) => r.rowDataId && String(r.rowDataId) === String(rejectionRow.rowDataId)) || null;
+};
+
+/** Fill the identity columns of a Rework row (items) from its Rejection row (+ that row's report). */
+const applyReworkIdentity = async (reworkHeaders, items, rejectionRow, reportRow) => {
+  if (!rejectionRow) return false;
+  const rep = reportRow === undefined ? await findReportRowForRejection(rejectionRow) : reportRow;
+  return writeParentFields(items, reworkHeaders, REWORK_IDENTITY_FIELDS, reworkIdentity(rejectionRow.items, rep?.items));
+};
+
+/** After a Rejection row changes, push its identity values to its Rework row(s). */
+const syncReworkIdentityFromRejection = async (rejectionRow, reportRow) => {
+  if (!rejectionRow?._id) return;
+  const reworkProcess = await Process.findOne({ processId: "MR/R/003A" });
+  if (!reworkProcess) return;
+  const linked = (reworkProcess.data || []).filter((r) => String(r.rowDataId) === String(rejectionRow._id));
+  if (!linked.length) return;
+  const rep = reportRow === undefined ? await findReportRowForRejection(rejectionRow) : reportRow;
+  let changed = false;
+  for (const r of linked) {
+    if (await applyReworkIdentity(reworkProcess.headers, r.items, rejectionRow, rep)) changed = true;
+  }
+  if (changed) {
+    reworkProcess.markModified("data");
+    await reworkProcess.save();
+  }
+};
+
+/** After a Production Report row is saved, refresh the Rework rows of its Rejection row(s). */
+const syncReworkIdentityFromReport = async (reportRowDataId, reportItems) => {
+  if (!reportRowDataId) return;
+  const rejection = await Process.findOne({ processId: "MR/R/003" }).select("data").lean();
+  const rejectRows = (rejection?.data || []).filter((r) => String(r.rowDataId) === String(reportRowDataId));
+  for (const rj of rejectRows) await syncReworkIdentityFromRejection(rj, { items: reportItems });
+};
+
+exports.REWORK_IDENTITY_FIELDS = REWORK_IDENTITY_FIELDS;
+
 exports.handleAddIntersection = async (process, items, rowDataId, userId) => {
   try {
     if (!Array.isArray(items))
@@ -429,6 +529,11 @@ exports.handleAddIntersection = async (process, items, rowDataId, userId) => {
     // ---- MR/R/002B (Break Hour) — report identity columns from the parent Production Report ----
     if (process.processId === "MR/R/002B") {
       await applyBreakIdentity(process, items, rowDataId);
+    }
+
+    // ---- MR/R/002A (Settings) — MACHINE / PART / OPT / PROGRAM from the parent Production Report ----
+    if (process.processId === "MR/R/002A") {
+      await applySettingsIdentity(process, items, rowDataId);
     }
 
     // ---- MR/R/003B (Action Taken) — MACHINE / PART / SHIFT / OPERATOR from the Rejection row ----
@@ -504,11 +609,6 @@ exports.handleAddIntersection = async (process, items, rowDataId, userId) => {
             },
             { key: "REWORK QTY", value: rejectQty, process: "value" },
             { key: "REJECT STAGE", value: rejectStage, process: "value" },
-            {
-              key: "ACTION PLAN",
-              value: "QA/R/007A",
-              process: "processId",
-            },
             { key: "VERIFIED BY", value: verifiedBy, process: "value" },
             { key: "RR STATUS", value: "", process: "select" },
           ],
@@ -517,6 +617,9 @@ exports.handleAddIntersection = async (process, items, rowDataId, userId) => {
 
         // Link internal process IDs safely
         reworkRow.items = await linkProcessIdItems(reworkRow.items);
+
+        // DATE / SHIFT / MACHINE / START-END TIME / OPERATOR from the Rejection row and its report
+        await applyReworkIdentity(reworkProcess.headers, reworkRow.items, rejectionRow);
 
         // Push row into rework process
         reworkProcess.data.push(reworkRow);
@@ -1692,6 +1795,11 @@ exports.handleUpdateIntersection = async (
       await applyBreakIdentity(process, items, row?.rowDataId);
     }
 
+    // ---- MR/R/002A (Settings) — identity columns always follow the Production Report ----
+    if (process.processId === "MR/R/002A") {
+      await applySettingsIdentity(process, items, row?.rowDataId);
+    }
+
     // ---- MR/R/003B (Action Taken) — identity always follows the Rejection row ----
     if (process.processId === "MR/R/003B") {
       await applyActionIdentity(process, items, row?.rowDataId);
@@ -1700,6 +1808,8 @@ exports.handleUpdateIntersection = async (
     // ---- MR/R/003 (Rejection Report) edited → its Action Taken rows follow ----
     if (process.processId === "MR/R/003") {
       await syncActionIdentityFromRejection(row?._id || rowId, items);
+      // … and its Rework rows (DATE / SHIFT / MACHINE / OPERATOR; times from its Production Report)
+      await syncReworkIdentityFromRejection({ _id: row?._id || rowId, rowDataId: row?.rowDataId, items });
     }
 
     // ---- MR/R/003B (Rework) ----
@@ -1740,9 +1850,9 @@ exports.handleUpdateIntersection = async (
               updateItem("PART NAME", partName || "");
               updateItem("PROBLEM DESCRIPTION", problemDesc || "");
               updateItem("REJECT STAGE", rejectStage || "");
-              updateItem("ACTION PLAN", items.find((i) => i.key === "ACTION PLAN")?.value || "");
               updateItem("VERIFIED BY", items.find((i) => i.key === "VERIFIED BY")?.value || "");
-              
+              await applyReworkIdentity(reworkReport.headers, existingReworkRow.items, rejectionRow);
+
               reworkReport.updatedBy = userId;
               reworkReport.markModified("data");
             } else {
@@ -1762,12 +1872,6 @@ exports.handleUpdateIntersection = async (
                     process: "value",
                   },
                   {
-                    key: "ACTION PLAN",
-                    value:
-                      items.find((i) => i.key === "ACTION PLAN")?.value || "",
-                    process: "value",
-                  },
-                  {
                     key: "VERIFIED BY",
                     value:
                       items.find((i) => i.key === "VERIFIED BY")?.value || "",
@@ -1781,6 +1885,7 @@ exports.handleUpdateIntersection = async (
                 ],
                 rowDataId: row.rowDataId,
               };
+              await applyReworkIdentity(reworkReport.headers, reworkRow.items, rejectionRow);
 
               reworkReport.data.push(reworkRow);
               reworkReport.updatedBy = userId;
@@ -1795,6 +1900,8 @@ exports.handleUpdateIntersection = async (
                 changedBy: userId,
               });
             }
+            // Previously never saved: editing Action Taken to MOVE TO = Rework created / updated nothing
+            await reworkReport.save();
           }
         }
       }
@@ -3022,6 +3129,9 @@ exports.handleUpdateIntersection = async (
 
       // Break Hour rows of this report show its DATE / SHIFT / TIMES / MACHINE / PART / PROGRAM
       await syncBreakIdentityFromReport(row?._id || rowId, items);
+      // Settings rows show its MACHINE / PART / OPT / PROGRAM; Rework rows its START / END TIME
+      await syncSettingsIdentityFromReport(row?._id || rowId, items);
+      await syncReworkIdentityFromReport(row?.rowDataId, items);
     } else if (process.processId === "ST/R/005") {
       const stockDataProcess = await Process.findOne({ processId: "ST/R/006" });
       if (!stockDataProcess) {
