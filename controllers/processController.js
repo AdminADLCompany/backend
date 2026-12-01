@@ -14,6 +14,23 @@ const {
   handleDeleteIntersection,
   calculateBreaks,
 } = require("../utils/intersections");
+const { allocateSerial } = require("../utils/serialNumber");
+
+/**
+ * Production Plan (MR/R/001) PLAN NO is issued by the server (PLN000001 …) and can't be edited.
+ * `keep` = the row's current PLAN NO on update. Mutates `items`.
+ */
+const ensurePlanNumber = async (items, keep = "") => {
+  const isPlanNo = (i) => String(i.key || "").trim().toUpperCase() === "PLAN NO";
+  let item = items.find(isPlanNo);
+  if (!item) {
+    item = { key: "PLAN NO", value: "", process: "value" };
+    items.unshift(item);
+  }
+  const existing = String(keep ?? "").trim();
+  item.value = existing || (await allocateSerial("PLAN_NO")).serial;
+  item.process = "value";
+};
 
 const ImageUploadArray = [
   "UPLOAD",
@@ -254,6 +271,11 @@ exports.addData = catchAsyncErrors(async (req, res, next) => {
 
   if (!Array.isArray(items)) {
     return next(new ErrorHandler("Items must be an array", 400));
+  }
+
+  // Production Plan: issue PLAN NO before intersections (it is copied to Procurement as PL NO)
+  if (process.processId === "MR/R/001") {
+    await ensurePlanNumber(items);
   }
 
   const intersectionResponse = await handleAddIntersection(
@@ -591,6 +613,14 @@ exports.updateData = catchAsyncErrors(async (req, res, next) => {
   }
 
   const oldData = { ...row.toObject() };
+
+  // Production Plan: PLAN NO can't be changed — keep the saved one (or issue one if it never had it)
+  if (process.processId === "MR/R/001") {
+    const saved = (row.items || []).find(
+      (i) => String(i.key || "").trim().toUpperCase() === "PLAN NO",
+    )?.value;
+    await ensurePlanNumber(items, saved);
+  }
 
   for (let i = 0; i < items.length; i++) {
     if (
@@ -1175,6 +1205,63 @@ exports.getProductDetails = catchAsyncErrors(async (req, res, next) => {
     { key: "3 SHIFT", value: Array.from(employeeName) },
   ];
 
+  // ---- Production Report (MR/R/002) dropdown sources ----
+  // Keys starting with "__" match no column; ItemsData.ProcessSelectOptions["MR/R/002"] maps
+  // them onto that process's own columns, so other processes are unaffected.
+  const [machineListProcess, productionReportProcess] = await Promise.all([
+    Process.findOne({ processId: "MN/R/001" }).select("data").lean(),
+    Process.findOne({ processId: "MR/R/002" }).select("data").lean(),
+  ]);
+  const cleanText = (v) => String(v ?? "").replace(/\s+/g, " ").trim();
+  const uniqueList = (values) => {
+    const seen = new Map();
+    values.forEach((v) => {
+      const text = cleanText(v);
+      if (!text || text === "-") return;
+      const key = text.toUpperCase();
+      if (!seen.has(key)) seen.set(key, text);
+    });
+    return [...seen.values()].sort((a, b) => a.localeCompare(b));
+  };
+  const itemVal = (row, key) => row.items?.find((i) => i.key === key)?.value;
+
+  const machineNames = uniqueList(
+    (machineListProcess?.data || []).map((r) => itemVal(r, "MACHINE NAME")),
+  );
+  const reportRows = productionReportProcess?.data || [];
+  const reportPartNos = uniqueList(reportRows.map((r) => itemVal(r, "PART NO")));
+  const reportPartNames = uniqueList(reportRows.map((r) => itemVal(r, "PART NAME")));
+  // PART NO ↔ PART NAME pairs actually used together (for narrowing / autofill)
+  const pairSeen = new Set();
+  const groupOfReportParts = [];
+  reportRows.forEach((r) => {
+    const no = cleanText(itemVal(r, "PART NO"));
+    const name = cleanText(itemVal(r, "PART NAME"));
+    if (!no || !name || no === "-" || name === "-") return;
+    const key = `${no.toUpperCase()}|${name.toUpperCase()}`;
+    if (pairSeen.has(key)) return;
+    pairSeen.add(key);
+    groupOfReportParts.push([{ "PART NO": no, "PART NAME": name }]);
+  });
+  // Active employees: STATUS not INACTIVE (when filled), otherwise no relieving date
+  const activeEmployees = uniqueList(
+    (employeeHistory.data || [])
+      .filter((r) => {
+        const status = cleanText(itemVal(r, "STATUS")).toUpperCase();
+        const relieved = cleanText(
+          itemVal(r, "DATE OF RELELIVING") ?? itemVal(r, "DATE OF RELIEVING"),
+        );
+        return status ? status !== "INACTIVE" : relieved === "";
+      })
+      .map((r) => itemVal(r, "NAME")),
+  );
+  response.push(
+    { key: "__MACHINE_NAMES", value: machineNames },
+    { key: "__REPORT_PART_NO", value: reportPartNos },
+    { key: "__REPORT_PART_NAME", value: reportPartNames },
+    { key: "__ACTIVE_EMPLOYEES", value: activeEmployees },
+  );
+
   res.status(200).json({
     success: true,
     data: response,
@@ -1183,6 +1270,7 @@ exports.getProductDetails = catchAsyncErrors(async (req, res, next) => {
     groupOfVendorList,
     groupOfCustomerList,
     groupOfProductionPlan,
+    groupOfReportParts,
   });
 });
 

@@ -40,6 +40,11 @@ const SERIAL_SEEDS = [
     padLength: DEFAULT_PAD_LENGTH,
     description: "Procurement Register PO Number",
   },
+  {
+    type: "PLAN_NO",
+    padLength: DEFAULT_PAD_LENGTH,
+    description: "Production Plan Number (PLN000001 …)",
+  },
 ];
 
 /**
@@ -197,6 +202,17 @@ const HEADER_UPDATES = [
  * Does not change values or process types — only the key/header label.
  */
 const HEADER_RENAMES = [
+  {
+    processId: "MR/R/001",
+    description:
+      "Production Plan — CUSTOMER NAME → CUSTOMER-NAME (Customer List dropdown with Others)",
+    renames: [
+      {
+        from: "CUSTOMER NAME",
+        to: "CUSTOMER-NAME",
+      },
+    ],
+  },
   {
     processId: "QA/R/003",
     description:

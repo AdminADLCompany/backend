@@ -4,6 +4,7 @@ const catchAsyncErrors = require("../middleware/catchAsyncErrors");
 const {
   prefixForType,
   formatSerial,
+  allocateSerial,
   DEFAULT_PAD_LENGTH,
 } = require("../utils/serialNumber");
 
@@ -60,39 +61,17 @@ exports.allocate = catchAsyncErrors(async (req, res, next) => {
     return next(new ErrorHandler("Serial type is required", 400));
   }
 
-  let prefix;
+  let issued;
   try {
-    prefix = prefixForType(type);
+    issued = await allocateSerial(type);
   } catch (err) {
-    return next(new ErrorHandler(err.message, err.statusCode || 400));
+    // Unknown type → 400 (set by prefixForType); anything else is a server error
+    return next(new ErrorHandler(err.message, err.statusCode || 500));
   }
-
-  const doc = await SerialNumber.findOneAndUpdate(
-    { type },
-    {
-      $inc: { lastNumber: 1 },
-      $setOnInsert: {
-        prefix,
-        padLength: DEFAULT_PAD_LENGTH,
-        description:
-          type === "ENQUIRE_NUMBER" ? "Quotation Enquiry Number" : "",
-      },
-    },
-    { new: true, upsert: true, setDefaultsOnInsert: true },
-  );
-
-  const number = doc.lastNumber;
-  const serial = formatSerial(doc.prefix || prefix, number, doc.padLength);
 
   res.status(200).json({
     success: true,
-    data: {
-      type,
-      number,
-      serial,
-      padLength: doc.padLength,
-      prefix: doc.prefix,
-    },
+    data: issued,
   });
 });
 
