@@ -344,6 +344,73 @@ const syncBreakIdentityFromReport = async (reportRowId, reportItems) => {
 
 exports.BREAK_IDENTITY_FIELDS = BREAK_IDENTITY_FIELDS;
 
+// ---- Rejection Report (MR/R/003) ← Production Report: MACHINE NAME / OPERATED BY ----
+// Copied when the report creates/updates its rejection row. They stay editable on the rejection row,
+// so an existing value is only filled when empty (a user's correction is kept).
+const REJECTION_FROM_REPORT = ["MACHINE NAME", "OPERATED BY"];
+
+const fillRejectionFromReport = (rejectItems, rejectHeaders = [], reportItems = [], { onlyIfEmpty = false } = {}) => {
+  const headerSet = new Set((rejectHeaders || []).map(normKeyUpper));
+  let changed = false;
+  REJECTION_FROM_REPORT.forEach((key, order) => {
+    if (!headerSet.has(key)) return;
+    const src = (reportItems || []).find((i) => normKeyUpper(i.key) === key);
+    const value = src?.value == null ? "" : String(src.value).trim();
+    let item = rejectItems.find((i) => normKeyUpper(i.key) === key);
+    if (!item) {
+      // New cell goes after SHIFT (MACHINE NAME, then OPERATED BY)
+      const shiftAt = rejectItems.findIndex((i) => normKeyUpper(i.key) === "SHIFT");
+      item = { key, value: "", process: "value" };
+      rejectItems.splice(shiftAt >= 0 ? shiftAt + 1 + order : rejectItems.length, 0, item);
+      changed = true;
+    }
+    if (onlyIfEmpty && String(item.value ?? "").trim() !== "") return;
+    if (String(item.value ?? "") !== value) {
+      item.value = value;
+      changed = true;
+    }
+  });
+  return changed;
+};
+
+// ---- Action Taken (MR/R/003B) identity columns ← parent Rejection row (read-only) ----
+const ACTION_IDENTITY_FIELDS = ["MACHINE NAME", "PART NO", "PART NAME", "SHIFT", "OPERATED BY"];
+
+const actionIdentityFromRejection = (rejectItems = []) =>
+  Object.fromEntries(
+    ACTION_IDENTITY_FIELDS.map((key) => {
+      const hit = (rejectItems || []).find((i) => normKeyUpper(i.key) === key);
+      return [key, { value: hit?.value == null ? "" : String(hit.value), process: "value" }];
+    }),
+  );
+
+/** Fill the identity columns of an Action Taken row from its Rejection row. */
+const applyActionIdentity = async (process, items, rejectionRowId) => {
+  if (!rejectionRowId) return;
+  const rejection = await Process.findOne({ processId: "MR/R/003" }).select("data").lean();
+  const rejectionRow = rejection?.data?.find((r) => String(r._id) === String(rejectionRowId));
+  if (!rejectionRow) return;
+  writeParentFields(items, process.headers, ACTION_IDENTITY_FIELDS, actionIdentityFromRejection(rejectionRow.items));
+};
+
+/** After a Rejection row changes, push its identity values to its Action Taken row(s). */
+const syncActionIdentityFromRejection = async (rejectionRowId, rejectItems) => {
+  const actionProcess = await Process.findOne({ processId: "MR/R/003B" });
+  if (!actionProcess) return;
+  const values = actionIdentityFromRejection(rejectItems);
+  let changed = false;
+  for (const r of actionProcess.data || []) {
+    if (String(r.rowDataId) !== String(rejectionRowId)) continue;
+    if (writeParentFields(r.items, actionProcess.headers, ACTION_IDENTITY_FIELDS, values)) changed = true;
+  }
+  if (changed) {
+    actionProcess.markModified("data");
+    await actionProcess.save();
+  }
+};
+
+exports.ACTION_IDENTITY_FIELDS = ACTION_IDENTITY_FIELDS;
+
 exports.handleAddIntersection = async (process, items, rowDataId, userId) => {
   try {
     if (!Array.isArray(items))
@@ -362,6 +429,11 @@ exports.handleAddIntersection = async (process, items, rowDataId, userId) => {
     // ---- MR/R/002B (Break Hour) — report identity columns from the parent Production Report ----
     if (process.processId === "MR/R/002B") {
       await applyBreakIdentity(process, items, rowDataId);
+    }
+
+    // ---- MR/R/003B (Action Taken) — MACHINE / PART / SHIFT / OPERATOR from the Rejection row ----
+    if (process.processId === "MR/R/003B") {
+      await applyActionIdentity(process, items, rowDataId);
     }
 
     // ---- MR/R/003B (Action Taken -> Rework) ----
@@ -1458,9 +1530,14 @@ exports.handleAddIntersection = async (process, items, rowDataId, userId) => {
             updateItem("PART NO", partNo);
             updateItem("PART NAME", partName);
             updateItem("REJECT QTY", rejectQty.toString());
-            // Optionally update empty fields if needed, or leave them be
+            // MACHINE NAME / OPERATED BY from the report — only where still empty (they're editable)
+            fillRejectionFromReport(existingRejectRow.items, rejectionReportProcess.headers, items, {
+              onlyIfEmpty: true,
+            });
 
             rejectionReportProcess.markModified("data");
+            // Its Action Taken rows show SHIFT / PART / MACHINE / OPERATOR from it
+            await syncActionIdentityFromRejection(existingRejectRow._id, existingRejectRow.items);
           } else {
             const newRejectRow = {
               items: [
@@ -1499,6 +1576,8 @@ exports.handleAddIntersection = async (process, items, rowDataId, userId) => {
             };
 
             newRejectRow.items = await linkProcessIdItems(newRejectRow.items);
+            // MACHINE NAME / OPERATED BY from the Production Report
+            fillRejectionFromReport(newRejectRow.items, rejectionReportProcess.headers, items);
             rejectionReportProcess.data.push(newRejectRow);
           }
           rejectionReportProcess.updatedBy = userId;
@@ -1611,6 +1690,16 @@ exports.handleUpdateIntersection = async (
     // ---- MR/R/002B (Break Hour) — report identity columns always follow the Production Report ----
     if (process.processId === "MR/R/002B") {
       await applyBreakIdentity(process, items, row?.rowDataId);
+    }
+
+    // ---- MR/R/003B (Action Taken) — identity always follows the Rejection row ----
+    if (process.processId === "MR/R/003B") {
+      await applyActionIdentity(process, items, row?.rowDataId);
+    }
+
+    // ---- MR/R/003 (Rejection Report) edited → its Action Taken rows follow ----
+    if (process.processId === "MR/R/003") {
+      await syncActionIdentityFromRejection(row?._id || rowId, items);
     }
 
     // ---- MR/R/003B (Rework) ----
@@ -2875,9 +2964,14 @@ exports.handleUpdateIntersection = async (
             updateItem("PART NO", partNo);
             updateItem("PART NAME", partName);
             updateItem("REJECT QTY", rejectQty.toString());
-            // Optionally update empty fields if needed, or leave them be
+            // MACHINE NAME / OPERATED BY from the report — only where still empty (they're editable)
+            fillRejectionFromReport(existingRejectRow.items, rejectionReportProcess.headers, items, {
+              onlyIfEmpty: true,
+            });
 
             rejectionReportProcess.markModified("data");
+            // Its Action Taken rows show SHIFT / PART / MACHINE / OPERATOR from it
+            await syncActionIdentityFromRejection(existingRejectRow._id, existingRejectRow.items);
           } else {
             const newRejectRow = {
               items: [
@@ -2917,6 +3011,8 @@ exports.handleUpdateIntersection = async (
 
             newRejectRow.items = await linkProcessIdItems(newRejectRow.items);
 
+            // MACHINE NAME / OPERATED BY from the Production Report
+            fillRejectionFromReport(newRejectRow.items, rejectionReportProcess.headers, items);
             rejectionReportProcess.data.push(newRejectRow);
           }
           rejectionReportProcess.updatedBy = userId;

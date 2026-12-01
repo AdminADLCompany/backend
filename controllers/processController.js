@@ -32,16 +32,8 @@ const ensurePlanNumber = async (items, keep = "") => {
   item.process = "value";
 };
 
-const ImageUploadArray = [
-  "UPLOAD",
-  "BEFORE",
-  "AFTER",
-  "CERTIFICATE",
-  "ACTION REPORT",
-  "NPD FORM",
-  "EVALUATE",
-  "IMAGE",
-];
+// Columns whose values are uploaded files — same list the upload routes accept
+const { UPLOAD_FIELDS: ImageUploadArray } = require("../utils/uploadFields");
 
 function toMinutes(t) {
   if (!t || t === "nil" || typeof t !== "string") return null;

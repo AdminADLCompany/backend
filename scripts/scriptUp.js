@@ -129,6 +129,28 @@ const HEADER_UPDATES = [
     ],
   },
   {
+    processId: "MR/R/003",
+    description:
+      "Rejection Report — MACHINE NAME / OPERATED BY after SHIFT (from the Production Report, editable)",
+    headers: [
+      { headerName: "MACHINE NAME", afterHeader: "SHIFT", processType: "select" },
+      { headerName: "OPERATED BY", afterHeader: "MACHINE NAME", processType: "select" },
+    ],
+  },
+  {
+    processId: "MR/R/003B",
+    description:
+      "Action Taken — MACHINE NAME / PART NO / PART NAME / SHIFT / OPERATED BY at the front (from the Rejection row, read-only) + REPORT ATTACHMENT",
+    headers: [
+      { headerName: "MACHINE NAME", index: 0, processType: "value" },
+      { headerName: "PART NO", afterHeader: "MACHINE NAME", processType: "value" },
+      { headerName: "PART NAME", afterHeader: "PART NO", processType: "value" },
+      { headerName: "SHIFT", afterHeader: "PART NAME", processType: "value" },
+      { headerName: "OPERATED BY", afterHeader: "SHIFT", processType: "value" },
+      { headerName: "REPORT ATTACHMENT", index: 999, processType: "image" },
+    ],
+  },
+  {
     processId: "MR/R/006",
     description: "Dispatch — TYPE after PART-NAME (Products dropdown linked to PART-NO / PART-NAME)",
     headers: [
@@ -694,6 +716,98 @@ async function backfillIncomingSubPart() {
   );
 }
 
+/**
+ * Rejection Report: fill empty MACHINE NAME / OPERATED BY from the Production Report that created
+ * the row (Rejection.rowDataId = Production Report row's rowDataId). Hand-added rows stay blank.
+ */
+async function backfillRejectionMachine() {
+  const rejection = await Process.findOne({ processId: "MR/R/003" });
+  const report = await Process.findOne({ processId: "MR/R/002" }).lean();
+  if (!rejection || !report) return;
+  const norm = (k) => String(k || "").trim().toUpperCase();
+  const KEYS = ["MACHINE NAME", "OPERATED BY"];
+  const headerSet = new Set((rejection.headers || []).map(norm));
+  if (!KEYS.some((k) => headerSet.has(k))) return;
+  console.log("\n→ MR/R/003 Rejection Report — fill MACHINE NAME / OPERATED BY from Production Report");
+  const reportByRowDataId = new Map(
+    (report.data || []).filter((r) => r.rowDataId).map((r) => [String(r.rowDataId), r]),
+  );
+  let updated = 0;
+  let unlinked = 0;
+  for (const row of rejection.data || []) {
+    const parent = reportByRowDataId.get(String(row.rowDataId));
+    if (!parent) {
+      unlinked += 1;
+      continue;
+    }
+    let changed = false;
+    KEYS.forEach((key) => {
+      if (!headerSet.has(key)) return;
+      const item = (row.items || []).find((i) => norm(i.key) === key);
+      if (!item || String(item.value ?? "").trim() !== "") return; // keep user values
+      const value = String((parent.items || []).find((i) => norm(i.key) === key)?.value ?? "").trim();
+      if (value) {
+        item.value = value;
+        changed = true;
+      }
+    });
+    if (changed) updated += 1;
+  }
+  if (updated) {
+    rejection.markModified("data");
+    await rejection.save();
+  }
+  console.log(
+    `  updated ${updated} row(s)` + (unlinked ? `; ${unlinked} row(s) not created from a Production Report (left to fill in)` : ""),
+  );
+}
+
+/** Action Taken: copy MACHINE NAME / PART NO / PART NAME / SHIFT / OPERATED BY from each row's Rejection row. */
+async function backfillActionIdentity() {
+  const action = await Process.findOne({ processId: "MR/R/003B" });
+  const rejection = await Process.findOne({ processId: "MR/R/003" }).lean();
+  if (!action || !rejection) return;
+  const norm = (k) => String(k || "").trim().toUpperCase();
+  const KEYS = ["MACHINE NAME", "PART NO", "PART NAME", "SHIFT", "OPERATED BY"];
+  const headerSet = new Set((action.headers || []).map(norm));
+  if (!KEYS.some((k) => headerSet.has(k))) return;
+  console.log("\n→ MR/R/003B Action Taken — fill identity columns from Rejection Report");
+  const rejectionById = new Map((rejection.data || []).map((r) => [String(r._id), r]));
+  let updated = 0;
+  let orphans = 0;
+  for (const row of action.data || []) {
+    const parent = rejectionById.get(String(row.rowDataId));
+    if (!parent) {
+      orphans += 1;
+      continue;
+    }
+    let changed = false;
+    KEYS.forEach((key, order) => {
+      if (!headerSet.has(key)) return;
+      const value = String((parent.items || []).find((i) => norm(i.key) === key)?.value ?? "");
+      let item = (row.items || []).find((i) => norm(i.key) === key);
+      if (!item) {
+        item = { key, value: "", process: "value" };
+        row.items.splice(Math.min(order, row.items.length), 0, item);
+        changed = true;
+      }
+      if (String(item.value ?? "") !== value) {
+        item.value = value;
+        item.process = "value";
+        changed = true;
+      }
+    });
+    if (changed) updated += 1;
+  }
+  if (updated) {
+    action.markModified("data");
+    await action.save();
+  }
+  console.log(
+    `  updated ${updated} row(s)` + (orphans ? `; ${orphans} row(s) have no matching Rejection row` : ""),
+  );
+}
+
 /** Break Hour: copy DATE … PROGRAM NO from each row's parent Production Report row. */
 async function backfillBreakIdentity() {
   const breakProcess = await Process.findOne({ processId: "MR/R/002B" });
@@ -894,6 +1008,8 @@ async function main() {
   await backfillEmployeeStatus();
   await backfillProtoIdentity();
   await backfillBreakIdentity();
+  await backfillRejectionMachine();
+  await backfillActionIdentity();
 
   // Stock Data formula backfill (idempotent — safe after header insert or re-run)
   {

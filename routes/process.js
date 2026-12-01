@@ -1,5 +1,6 @@
 const express = require("express");
 const router = express.Router();
+const { uploadFieldConfig } = require("../utils/uploadFields");
 const upload = require("../middleware/upload");
 
 const isAuthenticatedUser = require("../middleware/auth");
@@ -166,40 +167,12 @@ router
   .route("/data/:id")
   .post(
     isAuthenticatedUser,
-    upload.fields([
-      { name: "UPLOAD", maxCount: 1 },
-      { name: "BEFORE", maxCount: 1 },
-      { name: "AFTER", maxCount: 1 },
-      { name: "CERTIFICATE", maxCount: 1 },
-      { name: "ACTION REPORT", maxCount: 1 },
-      { name: "NPD FORM", maxCount: 1 },
-      { name: "EVALUATE", maxCount: 1 },
-      { name: "IMAGE", maxCount: 1 },
-      { name: "FILE UPLOAD", maxCount: 1 },
-      { name: "CALIBRATION CERTIFICATE NO / DATE", maxCount: 1 },
-      { name: "SERVICE REPORT", maxCount: 1 },
-      { name: "T-REPORT", maxCount: 1 },
-      { name: "MASTER PIECE UPLOAD", maxCount: 1 },
-    ]),
+    upload.fields(uploadFieldConfig()),
     addData,
   )
   .put(
     isAuthenticatedUser,
-    upload.fields([
-      { name: "UPLOAD", maxCount: 1 },
-      { name: "BEFORE", maxCount: 1 },
-      { name: "AFTER", maxCount: 1 },
-      { name: "CERTIFICATE", maxCount: 1 },
-      { name: "ACTION REPORT", maxCount: 1 },
-      { name: "NPD FORM", maxCount: 1 },
-      { name: "EVALUATE", maxCount: 1 },
-      { name: "IMAGE", maxCount: 1 },
-      { name: "FILE UPLOAD", maxCount: 1 },
-      { name: "CALIBRATION CERTIFICATE NO / DATE", maxCount: 1 },
-      { name: "SERVICE REPORT", maxCount: 1 },
-      { name: "T-REPORT", maxCount: 1 },
-      { name: "MASTER PIECE UPLOAD", maxCount: 1 },
-    ]),
+    upload.fields(uploadFieldConfig()),
     updateData,
   )
   .delete(isAuthenticatedUser, deleteData);
