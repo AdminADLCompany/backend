@@ -133,7 +133,9 @@ const buildIncomingInspectionItems = (procurementRow, inwardItems = []) => {
   const i = (key) => inwardItems.find((it) => it.key === key)?.value;
   return [
     { key: "PART NO", value: p("PART NO"), process: "value" },
-    { key: "PART NAME", value: p("PART NAME"), process: "value" },
+    // The sub part this material is for (Procurement Register SUB PART NAME, from the BOM).
+    // Not PART NAME: that is the finished product's name, the same for every line of a product.
+    { key: "SUB PART NAME", value: p("SUB PART NAME") || "", process: "value" },
     { key: "ITEM CATEGORY", value: p("ITEM CATEGORY"), process: "value" },
     { key: "ITEM CODE", value: p("ITEM CODE"), process: "value" },
     { key: "ITEM NAME", value: p("ITEM NAME") || i("ITEM NAME"), process: "value" },

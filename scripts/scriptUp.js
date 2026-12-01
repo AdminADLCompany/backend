@@ -198,6 +198,17 @@ const HEADER_UPDATES = [
  */
 const HEADER_RENAMES = [
   {
+    processId: "QA/R/003",
+    description:
+      "Incoming Inspection — PART NAME → SUB PART NAME (value comes from the Procurement Register)",
+    renames: [
+      {
+        from: "PART NAME",
+        to: "SUB PART NAME",
+      },
+    ],
+  },
+  {
     processId: "DD/R/012",
     description:
       "NPD Proto Model — rename PRODUCT STUDY → PRODUCT STUDY AND SAMPLES",
@@ -562,6 +573,58 @@ async function ensureOverheadProcess() {
   }
 }
 
+/**
+ * Incoming Inspection: SUB PART NAME from the Procurement Register row it came from
+ * (Incoming.rowDataId → Inward._id, Inward.rowDataId → Procurement._id). Replaces the old
+ * product PART NAME value carried over by the header rename. Rows whose chain is broken are left as is.
+ */
+async function backfillIncomingSubPart() {
+  const incoming = await Process.findOne({ processId: "QA/R/003" });
+  if (!incoming) return;
+  const norm = (k) => String(k || "").trim().toUpperCase();
+  if (!(incoming.headers || []).some((h) => norm(h) === "SUB PART NAME")) return;
+  const [inward, procurement] = await Promise.all([
+    Process.findOne({ processId: "PR/R/003A" }).lean(),
+    Process.findOne({ processId: "PR/R/003" }).lean(),
+  ]);
+  console.log("\n→ QA/R/003 Incoming Inspection — fill SUB PART NAME from Procurement Register");
+  const inwardById = new Map((inward?.data || []).map((r) => [String(r._id), r]));
+  const procurementById = new Map((procurement?.data || []).map((r) => [String(r._id), r]));
+  let updated = 0;
+  let unlinked = 0;
+  for (const row of incoming.data || []) {
+    const inwardRow = inwardById.get(String(row.rowDataId));
+    const prRow = inwardRow ? procurementById.get(String(inwardRow.rowDataId)) : null;
+    if (!prRow) {
+      unlinked += 1;
+      continue;
+    }
+    const subPart = String(
+      (prRow.items || []).find((i) => norm(i.key) === "SUB PART NAME")?.value ?? "",
+    ).trim();
+    let item = (row.items || []).find((i) => norm(i.key) === "SUB PART NAME");
+    if (!item) {
+      // Header exists but the row lacks the cell: add it right after PART NO
+      const at = (row.items || []).findIndex((i) => norm(i.key) === "PART NO");
+      item = { key: "SUB PART NAME", value: "", process: "value" };
+      row.items.splice(at >= 0 ? at + 1 : 0, 0, item);
+    }
+    if (String(item.value ?? "") !== subPart) {
+      item.value = subPart;
+      item.process = "value";
+      updated += 1;
+    }
+  }
+  if (updated) {
+    incoming.markModified("data");
+    await incoming.save();
+  }
+  console.log(
+    `  updated ${updated} row(s)` +
+      (unlinked ? `; ${unlinked} row(s) have no linked Inward/Procurement row (left unchanged)` : ""),
+  );
+}
+
 /** NPD Proto Model: copy ENQ NO / PART / FROM from each row's parent NPD Register row (NO / PART / FROM). */
 async function backfillProtoIdentity() {
   const proto = await Process.findOne({ processId: "DD/R/012" });
@@ -790,6 +853,9 @@ async function main() {
       console.warn("⚠  Process PR/R/003 not found — skip SUB PART NAME migration");
     }
   }
+
+  // Incoming Inspection SUB PART NAME — after the QA/R/003 rename and the Procurement migration
+  await backfillIncomingSubPart();
 
   // Products tree: sub-category names are unique per (category, parent) instead of per category.
   // syncIndexes() drops the old { name, category } unique index and builds the new one (idempotent).
