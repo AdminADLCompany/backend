@@ -10,6 +10,7 @@ const { sceduledLoss } = require("../utils/constants");
 const {
   handleAddIntersection,
   handleUpdateIntersection,
+  protoStatusItems,
   handleDeleteIntersection,
   calculateBreaks,
 } = require("../utils/intersections");
@@ -666,10 +667,12 @@ exports.updateData = catchAsyncErrors(async (req, res, next) => {
           items.find((i) => i.key === "MASTER PIECE") ||
           items.find((i) => i.key === "MASTER");
 
-        const hasPending = d12Items.some((i) => i.value === "Pending");
-        const hasInProgress = d12Items.some((i) => i.value === "In Progress");
+        // Only process-step columns count (ENQ NO / PART / FROM are identity, not steps)
+        const d12Steps = protoStatusItems(d12Items);
+        const hasPending = d12Steps.some((i) => i.value === "Pending");
+        const hasInProgress = d12Steps.some((i) => i.value === "In Progress");
         const allCompleted =
-          d12Items.length > 0 && d12Items.every((i) => i.value === "Completed");
+          d12Steps.length > 0 && d12Steps.every((i) => i.value === "Completed");
 
         const validationColor = d12Items.find((i) => i.key === "VALIDATION");
         const masterColor =

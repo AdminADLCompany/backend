@@ -214,6 +214,64 @@ const handleShiftScheduleItems = (items) => {
   return { success: true };
 };
 
+// ---- NPD Proto Model (DD/R/012) identity columns ----
+// ENQ NO / PART / FROM are copied from the parent NPD Register row (DD/R/010: NO / PART / FROM)
+// and can't be changed from the proto row. They are NOT process steps, so status roll-ups
+// (Pending / In Progress / Completed → PROTO colour) must ignore them.
+const PROTO_IDENTITY_FIELDS = [
+  { key: "ENQ NO", from: ["NO", "ENQ NO", "ENQUIRY NO"] },
+  { key: "PART", from: ["PART", "PART NAME"] },
+  { key: "FROM", from: ["FROM"] },
+];
+const PROTO_IDENTITY_KEYS = new Set(PROTO_IDENTITY_FIELDS.map((f) => f.key));
+const normKeyUpper = (k) => String(k || "").trim().toUpperCase();
+
+/** Proto row items that are process steps (identity columns removed). */
+const protoStatusItems = (items = []) =>
+  (items || []).filter((i) => !PROTO_IDENTITY_KEYS.has(normKeyUpper(i.key)));
+
+/** Values for ENQ NO / PART / FROM taken from an NPD Register row's items. */
+const protoIdentityFromNpd = (npdItems = []) =>
+  Object.fromEntries(
+    PROTO_IDENTITY_FIELDS.map(({ key, from }) => {
+      const hit = from
+        .map((k) => (npdItems || []).find((i) => normKeyUpper(i.key) === k))
+        .find(Boolean);
+      return [key, hit?.value == null ? "" : String(hit.value)];
+    }),
+  );
+
+/**
+ * Sets ENQ NO / PART / FROM on a proto row's items (mutates `items`) — only for identity columns
+ * that exist on the proto process (after script:up). Values the client sent are overwritten.
+ */
+const writeProtoIdentity = (items, headers = [], values = {}) => {
+  const headerSet = new Set((headers || []).map(normKeyUpper));
+  PROTO_IDENTITY_FIELDS.forEach(({ key }, order) => {
+    if (!headerSet.has(key)) return;
+    const value = values[key] ?? "";
+    const existing = items.find((i) => normKeyUpper(i.key) === key);
+    if (existing) {
+      existing.value = value;
+      existing.process = "value";
+    } else {
+      items.splice(Math.min(order, items.length), 0, { key, value, process: "value" });
+    }
+  });
+};
+
+/** Fill the identity columns of a proto row from its parent NPD Register row. */
+const applyProtoIdentity = async (process, items, npdRowId) => {
+  if (!npdRowId) return;
+  const npd = await Process.findOne({ processId: "DD/R/010" }).select("data").lean();
+  const npdRow = npd?.data?.find((r) => String(r._id) === String(npdRowId));
+  if (!npdRow) return;
+  writeProtoIdentity(items, process.headers, protoIdentityFromNpd(npdRow.items));
+};
+
+exports.protoStatusItems = protoStatusItems;
+exports.PROTO_IDENTITY_KEYS = PROTO_IDENTITY_KEYS;
+
 exports.handleAddIntersection = async (process, items, rowDataId, userId) => {
   try {
     if (!Array.isArray(items))
@@ -222,6 +280,11 @@ exports.handleAddIntersection = async (process, items, rowDataId, userId) => {
     // ---- MR/R/007 (Shift Schedule) — validate WEEK/FROM/TO; no linking ----
     if (process.processId === "MR/R/007") {
       return handleShiftScheduleItems(items);
+    }
+
+    // ---- DD/R/012 (NPD Proto Model) — ENQ NO / PART / FROM from the parent NPD row ----
+    if (process.processId === "DD/R/012") {
+      await applyProtoIdentity(process, items, rowDataId);
     }
 
     // ---- MR/R/003B (Action Taken -> Rework) ----
@@ -1448,6 +1511,11 @@ exports.handleUpdateIntersection = async (
       return handleShiftScheduleItems(items);
     }
 
+    // ---- DD/R/012 (NPD Proto Model) — ENQ NO / PART / FROM always follow the parent NPD row ----
+    if (process.processId === "DD/R/012") {
+      await applyProtoIdentity(process, items, row?.rowDataId);
+    }
+
     // ---- MR/R/003B (Rework) ----
     if (process.processId === "MR/R/003B") {
       const moveToItem = items.find((i) => i.key === "MOVE TO");
@@ -2372,10 +2440,12 @@ exports.handleUpdateIntersection = async (
           statusCode: 404,
         };
 
-      const hasPending = items.some((i) => i.value === "Pending");
-      const hasInProgress = items.some((i) => i.value === "In Progress");
+      // Only process-step columns count (ENQ NO / PART / FROM are identity, not steps)
+      const steps = protoStatusItems(items);
+      const hasPending = steps.some((i) => i.value === "Pending");
+      const hasInProgress = steps.some((i) => i.value === "In Progress");
       const allCompleted =
-        items.length > 0 && items.every((i) => i.value === "Completed");
+        steps.length > 0 && steps.every((i) => i.value === "Completed");
 
       const validationColor = items.find((i) => i.key === "VALIDATION");
       const masterColor = items.find((i) => i.key === "MASTER PIECE");
@@ -2428,16 +2498,22 @@ exports.handleUpdateIntersection = async (
           (r) => r.rowDataId && r.rowDataId.toString() === rowId.toString(),
         );
         if (d12Row) {
+          // Keep the proto row's ENQ NO / PART / FROM in step with the edited NPD row
+          writeProtoIdentity(d12Row.items, d12Process.headers, protoIdentityFromNpd(items));
+          d12Process.markModified("data");
+          await d12Process.save();
+
           const d12Items = d12Row.items;
+          const d12Steps = protoStatusItems(d12Items);
           const protoItem = items.find((i) => i.key === "PROTO");
           const validationItem = items.find((i) => i.key === "VALIDATION");
           const masterPieceItem = items.find((i) => i.key === "MASTER PIECE");
 
-          const hasPending = d12Items.some((i) => i.value === "Pending");
-          const hasInProgress = d12Items.some((i) => i.value === "In Progress");
+          const hasPending = d12Steps.some((i) => i.value === "Pending");
+          const hasInProgress = d12Steps.some((i) => i.value === "In Progress");
           const allCompleted =
-            d12Items.length > 0 &&
-            d12Items.every((i) => i.value === "Completed");
+            d12Steps.length > 0 &&
+            d12Steps.every((i) => i.value === "Completed");
 
           const validationColor = d12Items.find((i) => i.key === "VALIDATION");
           const masterColor = d12Items.find((i) => i.key === "MASTER PIECE");

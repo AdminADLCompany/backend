@@ -114,6 +114,16 @@ const HEADER_UPDATES = [
     ],
   },
   {
+    processId: "DD/R/012",
+    description:
+      "NPD Proto Model — ENQ NO / PART / FROM at the front (copied from the parent NPD Register row, read-only)",
+    headers: [
+      { headerName: "ENQ NO", index: 0, processType: "value" },
+      { headerName: "PART", afterHeader: "ENQ NO", processType: "value" },
+      { headerName: "FROM", afterHeader: "PART", processType: "value" },
+    ],
+  },
+  {
     processId: "HR/R/001",
     description: "Employee History — STATUS (ACTIVE / INACTIVE dropdown) after DATE OF RELELIVING",
     headers: [
@@ -552,6 +562,54 @@ async function ensureOverheadProcess() {
   }
 }
 
+/** NPD Proto Model: copy ENQ NO / PART / FROM from each row's parent NPD Register row (NO / PART / FROM). */
+async function backfillProtoIdentity() {
+  const proto = await Process.findOne({ processId: "DD/R/012" });
+  const npd = await Process.findOne({ processId: "DD/R/010" }).lean();
+  if (!proto || !npd) return;
+  console.log("\n→ DD/R/012 NPD Proto Model — fill ENQ NO / PART / FROM from NPD Register");
+  const norm = (k) => String(k || "").trim().toUpperCase();
+  const pick = (items, keys) => {
+    for (const k of keys) {
+      const hit = (items || []).find((i) => norm(i.key) === k);
+      if (hit) return hit.value == null ? "" : String(hit.value);
+    }
+    return "";
+  };
+  const npdById = new Map((npd.data || []).map((r) => [String(r._id), r]));
+  let filled = 0;
+  let orphans = 0;
+  for (const row of proto.data || []) {
+    const parent = npdById.get(String(row.rowDataId));
+    if (!parent) {
+      orphans += 1;
+      continue;
+    }
+    const values = {
+      "ENQ NO": pick(parent.items, ["NO", "ENQ NO", "ENQUIRY NO"]),
+      PART: pick(parent.items, ["PART", "PART NAME"]),
+      FROM: pick(parent.items, ["FROM"]),
+    };
+    let changed = false;
+    for (const [key, value] of Object.entries(values)) {
+      const item = (row.items || []).find((i) => norm(i.key) === key);
+      if (item && String(item.value ?? "") !== value) {
+        item.value = value;
+        item.process = "value";
+        changed = true;
+      }
+    }
+    if (changed) filled += 1;
+  }
+  if (filled) {
+    proto.markModified("data");
+    await proto.save();
+  }
+  console.log(
+    `  updated ${filled} row(s)` + (orphans ? `; ${orphans} row(s) have no matching NPD Register row` : ""),
+  );
+}
+
 /** Employee History: fill empty STATUS — INACTIVE when a relieving date is set, else ACTIVE. */
 async function backfillEmployeeStatus() {
   const employees = await Process.findOne({ processId: "HR/R/001" });
@@ -636,6 +694,7 @@ async function main() {
   );
 
   await backfillEmployeeStatus();
+  await backfillProtoIdentity();
 
   // Stock Data formula backfill (idempotent — safe after header insert or re-run)
   {
