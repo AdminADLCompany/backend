@@ -244,23 +244,43 @@ const protoIdentityFromNpd = (npdItems = []) =>
   );
 
 /**
+ * Copy columns from a parent row onto a child row's items (mutates `items`).
+ * keys    — the columns, in the order they sit at the front of the child row
+ * values  — { KEY: { value, process } } (process defaults to "value")
+ * Only columns that exist on the child process (headers) are written; values the client sent are
+ * overwritten, missing cells are inserted at their position. Returns true when anything changed.
+ */
+const writeParentFields = (items, headers = [], keys = [], values = {}) => {
+  const headerSet = new Set((headers || []).map(normKeyUpper));
+  let changed = false;
+  keys.forEach((key, order) => {
+    if (!headerSet.has(key)) return;
+    const value = values[key]?.value ?? "";
+    const process = values[key]?.process || "value";
+    const existing = items.find((i) => normKeyUpper(i.key) === key);
+    if (existing) {
+      if (String(existing.value ?? "") !== String(value) || existing.process !== process) changed = true;
+      existing.value = value;
+      existing.process = process;
+    } else {
+      items.splice(Math.min(order, items.length), 0, { key, value, process });
+      changed = true;
+    }
+  });
+  return changed;
+};
+
+/**
  * Sets ENQ NO / PART / FROM on a proto row's items (mutates `items`) — only for identity columns
  * that exist on the proto process (after script:up). Values the client sent are overwritten.
  */
-const writeProtoIdentity = (items, headers = [], values = {}) => {
-  const headerSet = new Set((headers || []).map(normKeyUpper));
-  PROTO_IDENTITY_FIELDS.forEach(({ key }, order) => {
-    if (!headerSet.has(key)) return;
-    const value = values[key] ?? "";
-    const existing = items.find((i) => normKeyUpper(i.key) === key);
-    if (existing) {
-      existing.value = value;
-      existing.process = "value";
-    } else {
-      items.splice(Math.min(order, items.length), 0, { key, value, process: "value" });
-    }
-  });
-};
+const writeProtoIdentity = (items, headers = [], values = {}) =>
+  writeParentFields(
+    items,
+    headers,
+    PROTO_IDENTITY_FIELDS.map((f) => f.key),
+    Object.fromEntries(Object.entries(values).map(([k, v]) => [k, { value: v, process: "value" }])),
+  );
 
 /** Fill the identity columns of a proto row from its parent NPD Register row. */
 const applyProtoIdentity = async (process, items, npdRowId) => {
@@ -273,6 +293,56 @@ const applyProtoIdentity = async (process, items, npdRowId) => {
 
 exports.protoStatusItems = protoStatusItems;
 exports.PROTO_IDENTITY_KEYS = PROTO_IDENTITY_KEYS;
+
+// ---- Break Hour (MR/R/002B) identity columns ----
+// Copied from the parent Production Report row (MR/R/002) and read-only on the break row, so the
+// Break Hour table shows which report each entry belongs to. Never summed into BREAK HOUR / OEE.
+const BREAK_IDENTITY_FIELDS = [
+  "DATE",
+  "SHIFT",
+  "START TIME",
+  "END TIME",
+  "MACHINE NAME",
+  "PART NO",
+  "PART NAME",
+  "PROGRAM NO",
+];
+
+/** { KEY: { value, process } } for the break identity columns, from Production Report items. */
+const breakIdentityFromReport = (reportItems = []) =>
+  Object.fromEntries(
+    BREAK_IDENTITY_FIELDS.map((key) => {
+      const hit = (reportItems || []).find((i) => normKeyUpper(i.key) === key);
+      return [key, { value: hit?.value == null ? "" : String(hit.value), process: hit?.process || "value" }];
+    }),
+  );
+
+/** Fill the identity columns of a Break Hour row from its Production Report row. */
+const applyBreakIdentity = async (process, items, productionRowId) => {
+  if (!productionRowId) return;
+  const report = await Process.findOne({ processId: "MR/R/002" }).select("data").lean();
+  const reportRow = report?.data?.find((r) => String(r._id) === String(productionRowId));
+  if (!reportRow) return;
+  writeParentFields(items, process.headers, BREAK_IDENTITY_FIELDS, breakIdentityFromReport(reportRow.items));
+};
+
+/** After a Production Report row is saved, push its identity values to its Break Hour row(s). */
+const syncBreakIdentityFromReport = async (reportRowId, reportItems) => {
+  const breakProcess = await Process.findOne({ processId: "MR/R/002B" });
+  if (!breakProcess) return;
+  const values = breakIdentityFromReport(reportItems);
+  let changed = false;
+  for (const r of breakProcess.data || []) {
+    if (String(r.rowDataId) !== String(reportRowId)) continue;
+    if (writeParentFields(r.items, breakProcess.headers, BREAK_IDENTITY_FIELDS, values)) changed = true;
+  }
+  if (changed) {
+    breakProcess.markModified("data");
+    await breakProcess.save();
+  }
+};
+
+exports.BREAK_IDENTITY_FIELDS = BREAK_IDENTITY_FIELDS;
 
 exports.handleAddIntersection = async (process, items, rowDataId, userId) => {
   try {
@@ -287,6 +357,11 @@ exports.handleAddIntersection = async (process, items, rowDataId, userId) => {
     // ---- DD/R/012 (NPD Proto Model) — ENQ NO / PART / FROM from the parent NPD row ----
     if (process.processId === "DD/R/012") {
       await applyProtoIdentity(process, items, rowDataId);
+    }
+
+    // ---- MR/R/002B (Break Hour) — report identity columns from the parent Production Report ----
+    if (process.processId === "MR/R/002B") {
+      await applyBreakIdentity(process, items, rowDataId);
     }
 
     // ---- MR/R/003B (Action Taken -> Rework) ----
@@ -625,12 +700,27 @@ exports.handleAddIntersection = async (process, items, rowDataId, userId) => {
       const date = items.find((i) => i.key === "DATE")?.value;
       const dcNo = items.find((i) => i.key === "DC NO")?.value;
 
-      const matchedProductRow = productsProcess.data.find((productRow) => {
-        const p = Object.fromEntries(
-          productRow.items.map((i) => [i.key, i.value]),
-        );
-        return p["PART NO"] === inputCode;
-      });
+      // The same PART NO can exist as several Products (e.g. CPX18 WV / CPX18-0 WOV, MALE / FEMALE):
+      // when the dispatch row has TYPE / PART-NAME, match on them too so the right BOM is booked
+      // out of stock; rows without them fall back to the PART NO match used before.
+      const norm = (v) => String(v ?? "").replace(/\s+/g, " ").trim().toUpperCase();
+      const inputType = norm(items.find((i) => i.key === "TYPE")?.value);
+      const inputPartName = norm(
+        (items.find((i) => i.key === "PART-NAME") || items.find((i) => i.key === "PART NAME"))?.value,
+      );
+      const productMap = (productRow) =>
+        Object.fromEntries(productRow.items.map((i) => [i.key, i.value]));
+      const samePartNo = productsProcess.data.filter(
+        (productRow) => productMap(productRow)["PART NO"] === inputCode,
+      );
+      const matchedProductRow =
+        samePartNo.find((productRow) => {
+          const p = productMap(productRow);
+          return (
+            (!inputType || norm(p["TYPE"]) === inputType) &&
+            (!inputPartName || norm(p["PART NAME"]) === inputPartName)
+          );
+        }) || samePartNo[0];
 
       if (!matchedProductRow)
         return {
@@ -1516,6 +1606,11 @@ exports.handleUpdateIntersection = async (
     // ---- DD/R/012 (NPD Proto Model) — ENQ NO / PART / FROM always follow the parent NPD row ----
     if (process.processId === "DD/R/012") {
       await applyProtoIdentity(process, items, row?.rowDataId);
+    }
+
+    // ---- MR/R/002B (Break Hour) — report identity columns always follow the Production Report ----
+    if (process.processId === "MR/R/002B") {
+      await applyBreakIdentity(process, items, row?.rowDataId);
     }
 
     // ---- MR/R/003B (Rework) ----
@@ -2828,6 +2923,9 @@ exports.handleUpdateIntersection = async (
           await rejectionReportProcess.save();
         }
       }
+
+      // Break Hour rows of this report show its DATE / SHIFT / TIMES / MACHINE / PART / PROGRAM
+      await syncBreakIdentityFromReport(row?._id || rowId, items);
     } else if (process.processId === "ST/R/005") {
       const stockDataProcess = await Process.findOne({ processId: "ST/R/006" });
       if (!stockDataProcess) {

@@ -129,6 +129,28 @@ const HEADER_UPDATES = [
     ],
   },
   {
+    processId: "MR/R/006",
+    description: "Dispatch — TYPE after PART-NAME (Products dropdown linked to PART-NO / PART-NAME)",
+    headers: [
+      { headerName: "TYPE", afterHeader: "PART-NAME", processType: "select" },
+    ],
+  },
+  {
+    processId: "MR/R/002B",
+    description:
+      "Break Hour — DATE / SHIFT / START TIME / END TIME / MACHINE NAME / PART NO / PART NAME / PROGRAM NO at the front (copied from the Production Report, read-only)",
+    headers: [
+      { headerName: "DATE", index: 0, processType: "date" },
+      { headerName: "SHIFT", afterHeader: "DATE", processType: "value" },
+      { headerName: "START TIME", afterHeader: "SHIFT", processType: "time" },
+      { headerName: "END TIME", afterHeader: "START TIME", processType: "time" },
+      { headerName: "MACHINE NAME", afterHeader: "END TIME", processType: "value" },
+      { headerName: "PART NO", afterHeader: "MACHINE NAME", processType: "value" },
+      { headerName: "PART NAME", afterHeader: "PART NO", processType: "value" },
+      { headerName: "PROGRAM NO", afterHeader: "PART NAME", processType: "value" },
+    ],
+  },
+  {
     processId: "HR/R/001",
     description: "Employee History — STATUS (ACTIVE / INACTIVE dropdown) after DATE OF RELELIVING",
     headers: [
@@ -247,6 +269,37 @@ const HEADER_RENAMES = [
     ],
   },
 ];
+
+/**
+ * Remove headers + their row cells (idempotent). Values in removed columns are dropped.
+ */
+const HEADER_REMOVALS = [
+  {
+    processId: "MR/R/006",
+    description: "Dispatch — remove DISPATCH and DESCRIPTION",
+    headers: ["DISPATCH", "DESCRIPTION"],
+  },
+];
+
+function removeHeadersOnProcess(process, names) {
+  const drop = new Set((names || []).map((n) => String(n).trim().toUpperCase()));
+  const norm = (k) => String(k || "").trim().toUpperCase();
+  const before = (process.headers || []).length;
+  const removedHeaders = (process.headers || []).filter((h) => drop.has(norm(h)));
+  process.headers = (process.headers || []).filter((h) => !drop.has(norm(h)));
+  let removedCells = 0;
+  for (const row of process.data || []) {
+    const n = (row.items || []).length;
+    row.items = (row.items || []).filter((i) => !drop.has(norm(i.key)));
+    removedCells += n - row.items.length;
+  }
+  const changed = process.headers.length !== before || removedCells > 0;
+  if (changed) {
+    process.markModified("headers");
+    process.markModified("data");
+  }
+  return { changed, removedHeaders, removedCells };
+}
 
 function isLocalUri(uri) {
   return /^mongodb:\/\/([^@/]*@)?(127\.0\.0\.1|localhost)(:\d+)?\//i.test(
@@ -641,6 +694,56 @@ async function backfillIncomingSubPart() {
   );
 }
 
+/** Break Hour: copy DATE … PROGRAM NO from each row's parent Production Report row. */
+async function backfillBreakIdentity() {
+  const breakProcess = await Process.findOne({ processId: "MR/R/002B" });
+  const report = await Process.findOne({ processId: "MR/R/002" }).lean();
+  if (!breakProcess || !report) return;
+  const KEYS = [
+    "DATE", "SHIFT", "START TIME", "END TIME", "MACHINE NAME", "PART NO", "PART NAME", "PROGRAM NO",
+  ];
+  const norm = (k) => String(k || "").trim().toUpperCase();
+  const headerSet = new Set((breakProcess.headers || []).map(norm));
+  if (!KEYS.some((k) => headerSet.has(k))) return;
+  console.log("\n→ MR/R/002B Break Hour — fill report columns from Production Report");
+  const reportById = new Map((report.data || []).map((r) => [String(r._id), r]));
+  let updated = 0;
+  let orphans = 0;
+  for (const row of breakProcess.data || []) {
+    const parent = reportById.get(String(row.rowDataId));
+    if (!parent) {
+      orphans += 1;
+      continue;
+    }
+    let changed = false;
+    KEYS.forEach((key, order) => {
+      if (!headerSet.has(key)) return;
+      const src = (parent.items || []).find((i) => norm(i.key) === key);
+      const value = src?.value == null ? "" : String(src.value);
+      const process = src?.process || "value";
+      let item = (row.items || []).find((i) => norm(i.key) === key);
+      if (!item) {
+        item = { key, value: "", process };
+        row.items.splice(Math.min(order, row.items.length), 0, item);
+        changed = true;
+      }
+      if (String(item.value ?? "") !== value || item.process !== process) {
+        item.value = value;
+        item.process = process;
+        changed = true;
+      }
+    });
+    if (changed) updated += 1;
+  }
+  if (updated) {
+    breakProcess.markModified("data");
+    await breakProcess.save();
+  }
+  console.log(
+    `  updated ${updated} row(s)` + (orphans ? `; ${orphans} row(s) have no matching Production Report row` : ""),
+  );
+}
+
 /** NPD Proto Model: copy ENQ NO / PART / FROM from each row's parent NPD Register row (NO / PART / FROM). */
 async function backfillProtoIdentity() {
   const proto = await Process.findOne({ processId: "DD/R/012" });
@@ -727,6 +830,22 @@ async function main() {
 
   await ensureOverheadProcess();
 
+  for (const removal of HEADER_REMOVALS) {
+    const proc = await Process.findOne({ processId: removal.processId });
+    if (!proc) {
+      console.warn(`⚠  Process ${removal.processId} not found — skip (${removal.description || ""})`);
+      continue;
+    }
+    const { changed, removedHeaders, removedCells } = removeHeadersOnProcess(proc, removal.headers);
+    console.log(`\n→ ${removal.processId} (${proc.process}) — ${removal.description || "remove headers"}`);
+    if (changed) {
+      await proc.save();
+      console.log(`  removed headers: [${removedHeaders.join(", ")}], ${removedCells} cell(s)`);
+    } else {
+      console.log("  nothing to remove");
+    }
+  }
+
   let totalApplied = 0;
   let totalSkipped = 0;
 
@@ -774,6 +893,7 @@ async function main() {
 
   await backfillEmployeeStatus();
   await backfillProtoIdentity();
+  await backfillBreakIdentity();
 
   // Stock Data formula backfill (idempotent — safe after header insert or re-run)
   {
