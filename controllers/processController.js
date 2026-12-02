@@ -13,6 +13,7 @@ const {
   protoStatusItems,
   handleDeleteIntersection,
   calculateBreaks,
+  BREAK_IDENTITY_FIELDS,
 } = require("../utils/intersections");
 const { allocateSerial } = require("../utils/serialNumber");
 
@@ -3387,6 +3388,242 @@ exports.getHrDepartmentDashboard = catchAsyncErrors(async (req, res, next) => {
         pct: fiveSAvg === null ? null : Number(((fiveSAvg / FIVE_S_TARGET) * 100).toFixed(1)),
         years: [...fiveSYears].sort((a, b) => b - a),
         filter: { year: fiveSYear, month: fiveSMonth },
+      },
+    },
+  });
+});
+
+/**
+ * Period filter → { start, end } epoch range (inclusive), or nulls for "all".
+ *   day   value "YYYY-MM-DD" → that day
+ *   month value "YYYY-MM"    → that month
+ *   year  value "YYYY"       → that year
+ */
+const periodRange = (mode, value) => {
+  const v = String(value || "").trim();
+  if (mode === "day" && /^\d{4}-\d{2}-\d{2}$/.test(v)) {
+    const [y, m, d] = v.split("-").map(Number);
+    return { start: new Date(y, m - 1, d).getTime(), end: new Date(y, m - 1, d + 1).getTime() - 1 };
+  }
+  if (mode === "month" && /^\d{4}-\d{2}$/.test(v)) {
+    const [y, m] = v.split("-").map(Number);
+    return { start: new Date(y, m - 1, 1).getTime(), end: new Date(y, m, 1).getTime() - 1 };
+  }
+  if (mode === "year" && /^\d{4}$/.test(v)) {
+    const y = Number(v);
+    return { start: new Date(y, 0, 1).getTime(), end: new Date(y + 1, 0, 1).getTime() - 1 };
+  }
+  return { start: null, end: null };
+};
+const inRange = (epoch, { start, end }) =>
+  epoch !== null && (start === null || epoch >= start) && (end === null || epoch <= end);
+
+// Manufacturing Department Dashboard (single call; every card has its own filter)
+// GET /manufacturing/dashboard
+//   oeeGroupBy=day|month|year & oeeStart & oeeEnd   — OEE trend
+//   oeeMode & oeeValue                              — overall OEE gauge (month / year / all)
+//   rejMode & rejValue                              — rejection rate
+//   dispGroupBy & dispStart & dispEnd & dispPart    — dispatch
+//   mpStart & mpEnd                                 — machine performance
+//   planMode & planValue                            — production plan donut + pending table
+exports.getManufacturingDepartmentDashboard = catchAsyncErrors(async (req, res, next) => {
+  const q = req.query || {};
+  const groupOf = (g) => (["day", "month", "year"].includes(g) ? g : "month");
+  const range = (s, e) => ({ start: toEpoch(s), end: toEpoch(e) });
+  const ids = ["MR/R/001", "MR/R/002", "MR/R/002A", "MR/R/002B", "MR/R/003", "MR/R/003A", "MR/R/003B", "MR/R/006"];
+  const processes = await Process.find({ processId: { $in: ids } })
+    .select("processId headers data")
+    .lean();
+  const byId = Object.fromEntries(processes.map((p) => [p.processId, p]));
+  const rowsOf = (id) => byId[id]?.data || [];
+  const num = (v) => {
+    const n = parseFloat(String(v ?? "").replace("%", ""));
+    return Number.isFinite(n) ? n : null;
+  };
+  const norm = (v) => String(v ?? "").replace(/\s+/g, " ").trim().toUpperCase();
+  const dateOf = (row, keys = ["DATE"]) => toEpoch(designVal(row.items, keys));
+  const round = (n, d = 2) => Number(Number(n).toFixed(d));
+  const avg = (arr) => (arr.length ? round(arr.reduce((s, n) => s + n, 0) / arr.length) : null);
+  const years = new Set();
+  const noteYear = (epoch) => epoch !== null && years.add(new Date(epoch).getFullYear());
+
+  // ---- Production Report rows (DATE, OEE, ACTUAL) ----
+  const reportRows = rowsOf("MR/R/002").map((row) => {
+    const date = dateOf(row);
+    noteYear(date);
+    return {
+      id: String(row._id),
+      date,
+      oee: num(designVal(row.items, ["OEE"])),
+      actual: num(designVal(row.items, ["ACTUAL"])) || 0,
+    };
+  });
+  const reportById = new Map(reportRows.map((r) => [r.id, r]));
+
+  // 1. OEE trend — average OEE per day / month / year
+  const oeeGroupBy = groupOf(q.oeeGroupBy);
+  const oeeTrendRange = range(q.oeeStart, q.oeeEnd);
+  const oeeBuckets = new Map();
+  reportRows.forEach((r) => {
+    if (r.oee === null || !inRange(r.date, oeeTrendRange)) return;
+    const { key, label } = periodOf(r.date, oeeGroupBy);
+    const b = oeeBuckets.get(key) || { key, period: label, total: 0, count: 0 };
+    b.total += r.oee;
+    b.count += 1;
+    oeeBuckets.set(key, b);
+  });
+  const oeeTrend = [...oeeBuckets.values()]
+    .sort((a, b) => a.key.localeCompare(b.key))
+    .map((b) => ({ key: b.key, period: b.period, oee: round(b.total / b.count), entries: b.count }));
+
+  // 2. Overall OEE (gauge) for a month / year
+  const oeeGaugeRange = periodRange(q.oeeMode, q.oeeValue);
+  const gaugeValues = reportRows.filter((r) => r.oee !== null && inRange(r.date, oeeGaugeRange)).map((r) => r.oee);
+
+  // 3. Rejection rate = Σ REJECT QTY (Rejection Report) ÷ Σ ACTUAL (Production Report) × 100
+  const rejRange = periodRange(q.rejMode, q.rejValue);
+  const rejectQty = rowsOf("MR/R/003").reduce((s, row) => {
+    const date = dateOf(row);
+    return inRange(date, rejRange) ? s + (num(designVal(row.items, ["REJECT QTY"])) || 0) : s;
+  }, 0);
+  const actualQty = reportRows.reduce((s, r) => (inRange(r.date, rejRange) ? s + r.actual : s), 0);
+
+  // 4 / 5. Open Action Taken / Rework rows (status exactly OPEN)
+  const countOpen = (id, key) => rowsOf(id).filter((row) => norm(designVal(row.items, [key])) === "OPEN").length;
+
+  // 6. Dispatch — Σ QTY, trend per day / month / year, optional part filter
+  const dispGroupBy = groupOf(q.dispGroupBy);
+  const dispRange = range(q.dispStart, q.dispEnd);
+  const dispPart = norm(q.dispPart);
+  const dispatchRows = rowsOf("MR/R/006").map((row) => {
+    const date = dateOf(row);
+    noteYear(date);
+    return {
+      date,
+      planNo: norm(designVal(row.items, ["PLAN-NO", "PLAN NO"])),
+      partNo: String(designVal(row.items, ["PART-NO", "PART NO"]) || "").trim(),
+      qty: num(designVal(row.items, ["QTY"])) || 0,
+    };
+  });
+  const dispBuckets = new Map();
+  let dispatchTotal = 0;
+  dispatchRows.forEach((d) => {
+    if (!inRange(d.date, dispRange)) return;
+    if (dispPart && norm(d.partNo) !== dispPart) return;
+    dispatchTotal += d.qty;
+    const { key, label } = periodOf(d.date, dispGroupBy);
+    const b = dispBuckets.get(key) || { key, period: label, qty: 0 };
+    b.qty += d.qty;
+    dispBuckets.set(key, b);
+  });
+  const dispatchTrend = [...dispBuckets.values()].sort((a, b) => a.key.localeCompare(b.key));
+  const dispatchParts = [...new Set(dispatchRows.map((d) => d.partNo).filter(Boolean))].sort();
+
+  // 7. Machine performance — Settings dated by their Production Report row; Break Hour loss minutes
+  const mpRange = range(q.mpStart, q.mpEnd);
+  const parentDate = (row) => {
+    const parent = reportById.get(String(row.rowDataId));
+    return parent ? parent.date : dateOf(row);
+  };
+  const settingTimes = [];
+  const setupLosses = [];
+  rowsOf("MR/R/002A").forEach((row) => {
+    if (!inRange(parentDate(row), mpRange)) return;
+    const st = num(designVal(row.items, ["SETTING TIME"]));
+    const sl = num(designVal(row.items, ["SET UP LOSS"]));
+    if (st !== null) settingTimes.push(st);
+    if (sl !== null) setupLosses.push(sl);
+  });
+  const breakIdentity = new Set(BREAK_IDENTITY_FIELDS.map(normKey));
+  const lossKeys = (byId["MR/R/002B"]?.headers || []).map(normKey).filter((h) => !breakIdentity.has(h));
+  const breakTotals = [];
+  rowsOf("MR/R/002B").forEach((row) => {
+    if (!inRange(parentDate(row), mpRange)) return;
+    const total = (row.items || []).reduce(
+      (s, i) => (lossKeys.includes(normKey(i.key)) ? s + (num(i.value) || 0) : s),
+      0,
+    );
+    breakTotals.push(total);
+  });
+
+  // 8 / 9. Production plan — plan qty vs dispatched (by PLAN NO) + pending plans
+  const planRange = periodRange(q.planMode, q.planValue);
+  const PLAN_STAGES = [
+    ["rm", "RM"],
+    ["incomingInspection", "INCOMING INSPECTION"],
+    ["outProcess", "OUT PROCESS"],
+    ["machining", "MACHINE"],
+    ["assembly", "ASSEMBLY"],
+  ];
+  const dispatchedByPlan = new Map();
+  dispatchRows.forEach((d) => {
+    if (d.planNo) dispatchedByPlan.set(d.planNo, (dispatchedByPlan.get(d.planNo) || 0) + d.qty);
+  });
+  let planQty = 0;
+  let dispatchedQty = 0;
+  const pendingRows = [];
+  rowsOf("MR/R/001").forEach((row) => {
+    const date = dateOf(row);
+    noteYear(date);
+    if (!inRange(date, planRange)) return;
+    const planNo = String(designVal(row.items, ["PLAN NO"]) || "").trim();
+    const qty = num(designVal(row.items, ["PLAN QTY"])) || 0;
+    planQty += qty;
+    if (planNo) dispatchedQty += dispatchedByPlan.get(norm(planNo)) || 0;
+    const stages = Object.fromEntries(
+      PLAN_STAGES.map(([field, key]) => [field, String(designVal(row.items, [key]) || "").trim()]),
+    );
+    const pending = PLAN_STAGES.some(([field]) => stages[field].toLowerCase() !== "completed");
+    if (pending) {
+      pendingRows.push({
+        _id: row._id,
+        date,
+        planNo,
+        partNo: String(designVal(row.items, ["PART-NO", "PART NO"]) || "").trim(),
+        partName: String(designVal(row.items, ["PART-NAME", "PART NAME"]) || "").trim(),
+        planQty: qty,
+        ...stages,
+      });
+    }
+  });
+  pendingRows.sort((a, b) => (b.date || 0) - (a.date || 0));
+
+  res.status(200).json({
+    success: true,
+    data: {
+      years: [...years].sort((a, b) => b - a),
+      oee: {
+        trend: oeeTrend,
+        groupBy: oeeGroupBy,
+        average: avg(gaugeValues),
+        records: gaugeValues.length,
+      },
+      rejection: {
+        rate: actualQty > 0 ? round((rejectQty / actualQty) * 100) : null,
+        rejectQty,
+        actualQty,
+      },
+      actionOpen: { count: countOpen("MR/R/003B", "ACTION PLAN STATUS") },
+      reworkOpen: { count: countOpen("MR/R/003A", "RR STATUS") },
+      dispatch: {
+        totalQty: dispatchTotal,
+        trend: dispatchTrend,
+        groupBy: dispGroupBy,
+        parts: dispatchParts,
+      },
+      machine: {
+        avgSettingTime: avg(settingTimes),
+        avgSetupLoss: avg(setupLosses),
+        avgBreakHour: avg(breakTotals),
+        settingsCount: settingTimes.length,
+        breakCount: breakTotals.length,
+      },
+      plan: {
+        planQty,
+        dispatchedQty,
+        remainingQty: Math.max(planQty - dispatchedQty, 0),
+        pendingCount: pendingRows.length,
+        pendingRows,
       },
     },
   });
