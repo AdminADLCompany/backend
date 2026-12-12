@@ -262,10 +262,17 @@ exports.deleteProduct = catchAsyncErrors(async (req, res, next) => {
 });
 
 exports.addGraphData = catchAsyncErrors(async (req, res, next) => {
-  const { graph } = req.body;
+  const { graph, graphAxis } = req.body;
 
   if (!graph || !Array.isArray(graph)) {
     return next(new ErrorHandler("Graph must be an array of objects", 400));
+  }
+  if (graphAxis) {
+    const points = Math.max(0, ...graph.map((line) => line?.data?.length || 0));
+    const flow = graphAxis.data;
+    if (!Array.isArray(flow) || flow.length !== points || !flow.every(Number.isFinite)) {
+      return next(new ErrorHandler("Every point on the graph needs a flow value", 400));
+    }
   }
 
   const product = await Product.findByIdAndUpdate(
@@ -274,6 +281,8 @@ exports.addGraphData = catchAsyncErrors(async (req, res, next) => {
       graph,
       updatedAt: Date.now(),
       updatedBy: req.user._id,
+      // Never keep old flow values next to a new graph
+      ...(graphAxis ? { graphAxis } : { $unset: { graphAxis: 1 } }),
     },
     { new: true, runValidators: true },
   ).populate("updatedBy", "name email");

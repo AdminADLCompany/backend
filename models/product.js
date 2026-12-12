@@ -89,6 +89,11 @@ const productSchema = new mongoose.Schema({
         ],
         default: []
     },
+    // Bottom axis of the graph: one flow value per point. Missing on older graphs (points are numbered)
+    graphAxis: {
+        name: { type: String },
+        data: { type: [Number], default: undefined }
+    },
     updatedBy: {
         type: mongoose.Schema.Types.ObjectId,
         ref: "User"
