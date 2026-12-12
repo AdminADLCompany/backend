@@ -109,6 +109,11 @@ const buildStockDataItems = ({
   return items;
 };
 
+exports.ensureStockItem = ensureStockItem;
+const {
+  adjustStockColumn,
+  contributionOf,
+} = require("./orderStoreRequest");
 exports.recalculateStockDataItems = recalculateStockDataItems;
 exports.buildStockDataItems = buildStockDataItems;
 
@@ -1734,12 +1739,16 @@ exports.handleAddIntersection = async (process, items, rowDataId, userId) => {
         } else if (inOut === "OUT") {
           currentOut += qty;
           outItem.value = currentOut.toString();
+        } else if (inOut === "REQUEST") {
+          const requestItem = ensureStockItem(stockRow.items, "REQUEST");
+          requestItem.value = String((parseFloat(requestItem.value || 0) || 0) + qty);
         }
 
         recalculateStockDataItems(stockRow.items);
       } else {
         const initialIn = inOut === "IN" ? qty : 0;
         const initialOut = inOut === "OUT" ? qty : 0;
+        const initialRequest = inOut === "REQUEST" ? qty : 0;
 
         stockDataProcess.data.push({
           items: buildStockDataItems({
@@ -1748,6 +1757,7 @@ exports.handleAddIntersection = async (process, items, rowDataId, userId) => {
             itemName,
             inn: initialIn,
             out: initialOut,
+            request: initialRequest,
           }),
           rowDataId,
         });
@@ -3142,141 +3152,16 @@ exports.handleUpdateIntersection = async (
         };
       }
 
-      const prevItems = Array.isArray(previousItems) ? previousItems : [];
-      const prevItemCategory = (prevItems.find((i) => i.key === "ITEM CATEGORY")?.value || "").toString().trim();
-      const prevItemCode = (prevItems.find((i) => i.key === "ITEM CODE")?.value || "").toString().trim();
-      const prevInOut = (prevItems.find((i) => i.key === "IN / OUT" || i.key === "IN/OUT")?.value || "").toString().trim().toUpperCase();
-      const prevQty = parseFloat(prevItems.find((i) => i.key === "QTY")?.value || 0) || 0;
-
-      const newItemCategory = (items.find((i) => i.key === "ITEM CATEGORY")?.value || "").toString().trim();
-      const newItemCode = (items.find((i) => i.key === "ITEM CODE")?.value || "").toString().trim();
-      const newItemName = (items.find((i) => i.key === "ITEM NAME")?.value || "").toString().trim();
-      const newInOut = (items.find((i) => i.key === "IN / OUT" || i.key === "IN/OUT")?.value || "").toString().trim().toUpperCase();
-      const newQty = parseFloat(items.find((i) => i.key === "QTY")?.value || 0) || 0;
-
-      const findStockRow = (code, category) => {
-        if (!code) return null;
-        let match = stockDataProcess.data.find((r) => {
-          const rCode = (r.items.find((i) => i.key.trim() === "ITEM CODE")?.value || "").toString().trim();
-          const rCategory = (r.items.find((i) => i.key.trim() === "ITEM CATEGORY")?.value || "").toString().trim();
-          if (category) {
-            return rCode.toLowerCase() === code.toLowerCase() && rCategory.toLowerCase() === category.toLowerCase();
-          }
-          return rCode.toLowerCase() === code.toLowerCase();
-        });
-        if (!match) {
-          match = stockDataProcess.data.find((r) => {
-            const rCode = (r.items.find((i) => i.key.trim() === "ITEM CODE")?.value || "").toString().trim();
-            return rCode.toLowerCase() === code.toLowerCase();
-          });
-        }
-        return match;
-      };
-
-      const isSameItem =
-        prevItemCode &&
-        newItemCode &&
-        prevItemCode.toLowerCase() === newItemCode.toLowerCase() &&
-        (!prevItemCategory || !newItemCategory || prevItemCategory.toLowerCase() === newItemCategory.toLowerCase());
-
-      if (isSameItem) {
-        let stockRow = findStockRow(newItemCode, newItemCategory);
-        if (stockRow) {
-          const inItem = ensureStockItem(stockRow.items, "IN");
-          const outItem = ensureStockItem(stockRow.items, "OUT");
-
-          let currentIn = parseFloat(inItem.value || 0) || 0;
-          let currentOut = parseFloat(outItem.value || 0) || 0;
-
-          // Revert previous contribution
-          if (prevInOut === "IN") {
-            currentIn -= prevQty;
-          } else if (prevInOut === "OUT") {
-            currentOut -= prevQty;
-          }
-
-          // Apply new contribution
-          if (newInOut === "IN") {
-            currentIn += newQty;
-          } else if (newInOut === "OUT") {
-            currentOut += newQty;
-          }
-
-          inItem.value = currentIn.toString();
-          outItem.value = currentOut.toString();
-          recalculateStockDataItems(stockRow.items);
-        } else if (newItemCode) {
-          const initialIn = newInOut === "IN" ? newQty : 0;
-          const initialOut = newInOut === "OUT" ? newQty : 0;
-
-          stockDataProcess.data.push({
-            items: buildStockDataItems({
-              itemCategory: newItemCategory,
-              itemCode: newItemCode,
-              itemName: newItemName,
-              inn: initialIn,
-              out: initialOut,
-            }),
-            rowDataId: row.rowDataId || rowId,
-          });
-        }
-      } else {
-        // Revert previous contribution from previous item's stock row
-        if (prevItemCode) {
-          let prevStockRow = findStockRow(prevItemCode, prevItemCategory);
-          if (prevStockRow) {
-            const inItem = ensureStockItem(prevStockRow.items, "IN");
-            const outItem = ensureStockItem(prevStockRow.items, "OUT");
-
-            let currentIn = parseFloat(inItem.value || 0) || 0;
-            let currentOut = parseFloat(outItem.value || 0) || 0;
-
-            if (prevInOut === "IN") {
-              currentIn -= prevQty;
-              inItem.value = currentIn.toString();
-            } else if (prevInOut === "OUT") {
-              currentOut -= prevQty;
-              outItem.value = currentOut.toString();
-            }
-            recalculateStockDataItems(prevStockRow.items);
-          }
-        }
-
-        // Apply new contribution to new item's stock row
-        if (newItemCode) {
-          let newStockRow = findStockRow(newItemCode, newItemCategory);
-          if (newStockRow) {
-            const inItem = ensureStockItem(newStockRow.items, "IN");
-            const outItem = ensureStockItem(newStockRow.items, "OUT");
-
-            let currentIn = parseFloat(inItem.value || 0) || 0;
-            let currentOut = parseFloat(outItem.value || 0) || 0;
-
-            if (newInOut === "IN") {
-              currentIn += newQty;
-              inItem.value = currentIn.toString();
-            } else if (newInOut === "OUT") {
-              currentOut += newQty;
-              outItem.value = currentOut.toString();
-            }
-            recalculateStockDataItems(newStockRow.items);
-          } else {
-            const initialIn = newInOut === "IN" ? newQty : 0;
-            const initialOut = newInOut === "OUT" ? newQty : 0;
-
-            stockDataProcess.data.push({
-              items: buildStockDataItems({
-                itemCategory: newItemCategory,
-                itemCode: newItemCode,
-                itemName: newItemName,
-                inn: initialIn,
-                out: initialOut,
-              }),
-              rowDataId: row.rowDataId || rowId,
-            });
-          }
-        }
-      }
+      // Take back what the row added before, then add what it adds now
+      // (IN / OUT / REQUEST column of the matching Stock Data row; a moved item moves the qty)
+      const prev = contributionOf(Array.isArray(previousItems) ? previousItems : []);
+      const next = contributionOf(items);
+      adjustStockColumn(stockDataProcess, { ...prev, delta: -prev.qty });
+      adjustStockColumn(stockDataProcess, {
+        ...next,
+        delta: next.qty,
+        rowDataId: row?.rowDataId || rowId,
+      });
 
       stockDataProcess.markModified("data");
       stockDataProcess.updatedBy = userId;
@@ -3560,6 +3445,9 @@ exports.handleDeleteIntersection = async (
             } else if (inOut === "OUT") {
               currentOut -= qty;
               outItem.value = currentOut.toString();
+            } else if (inOut === "REQUEST") {
+              const requestItem = ensureStockItem(stockRow.items, "REQUEST");
+              requestItem.value = String((parseFloat(requestItem.value || 0) || 0) - qty);
             }
 
             recalculateStockDataItems(stockRow.items);

@@ -52,4 +52,16 @@ const processSchema = new mongoose.Schema({
 
 processSchema.plugin(historyPlugin, { collectionName: "Process" });
 
+// Order List (MS/R/006): keep its Store Register REQUEST rows and Stock Data REQUEST in sync.
+// Runs after every save of the order list (add, edit, delete, quotation → order, bulk insert).
+processSchema.post('save', async function (doc) {
+    if (doc.processId !== 'MS/R/006') return;
+    try {
+        const { syncOrderStoreRequests } = require('../utils/orderStoreRequest');
+        await syncOrderStoreRequests(doc, doc.updatedBy);
+    } catch (err) {
+        console.error('Order List → Store Register sync failed:', err.message);
+    }
+});
+
 module.exports = mongoose.model('Process', processSchema);

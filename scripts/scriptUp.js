@@ -24,6 +24,7 @@ const {
   DEFAULT_PAD_LENGTH,
 } = require("../utils/serialNumber");
 const { recalculateStockDataItems } = require("../utils/intersections");
+const { syncOrderStoreRequests } = require("../utils/orderStoreRequest");
 
 const ALLOW_REMOTE = process.argv.includes("--allow-remote");
 const dbUri = process.env.DB_LOCAL_URI;
@@ -1128,6 +1129,25 @@ async function normalizePmStatus() {
   }
 }
 
+/**
+ * Order List (MS/R/006) → Store Register (ST/R/005) REQUEST rows, and their qty in Stock Data REQUEST.
+ * Same reconcile the app runs after every Order List save, so re-running changes nothing.
+ */
+async function backfillOrderStoreRequests() {
+  console.log("\n→ MS/R/006 Order List → ST/R/005 Store Register REQUEST rows (+ ST/R/006 REQUEST)");
+  const orders = await Process.findOne({ processId: "MS/R/006" });
+  if (!orders) {
+    console.warn("⚠  Process MS/R/006 not found — skip");
+    return;
+  }
+  const r = await syncOrderStoreRequests(orders);
+  console.log(
+    r.created || r.updated || r.removed
+      ? `  created ${r.created}, updated ${r.updated}, removed ${r.removed} Store Register row(s)`
+      : "  already in sync",
+  );
+}
+
 async function main() {
   if (!dbUri) {
     throw new Error("DB_LOCAL_URI is not set in config/config.env");
@@ -1213,6 +1233,7 @@ async function main() {
   await backfillSettingsIdentity();
   await backfillReworkIdentity();
   await removeReworkActionPlans();
+  await backfillOrderStoreRequests();
 
   // Stock Data formula backfill (idempotent — safe after header insert or re-run)
   {
