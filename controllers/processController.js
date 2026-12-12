@@ -6,7 +6,7 @@ const History = require("../models/history");
 const ErrorHandler = require("../utils/errorHandler");
 const catchAsyncErrors = require("../middleware/catchAsyncErrors");
 const storage = require("../services/storage");
-const { sceduledLoss } = require("../utils/constants");
+const { sceduledLoss, QL_STATUS_KEPT } = require("../utils/constants");
 const {
   handleAddIntersection,
   handleUpdateIntersection,
@@ -362,8 +362,10 @@ exports.addData = catchAsyncErrors(async (req, res, next) => {
         const status = String(qlStatusItem.value || "")
           .trim()
           .toUpperCase();
-        // Keep ORDER / ORDER_HOLDED; otherwise derive from QUOTATION NO
-        if (status !== "ORDER" && status !== "ORDER_HOLDED") {
+        // Keep ORDER / ORDER_HOLDED / REGRET / WITHDRAW; otherwise derive from QUOTATION NO
+        if (QL_STATUS_KEPT.includes(status)) {
+          qlStatusItem.value = status;
+        } else {
           const quotationNo = quotationItem?.value?.trim() || "";
           qlStatusItem.value =
             quotationNo === "" ? "WAITING FOR QUOTE" : "WAITING FOR ORDER";

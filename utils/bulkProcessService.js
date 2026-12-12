@@ -1,7 +1,7 @@
 const mongoose = require("mongoose");
 const Process = require("../models/process");
 const History = require("../models/history");
-const { bulkEntryConfigs } = require("./constants");
+const { bulkEntryConfigs, QL_STATUS_KEPT } = require("./constants");
 const {
   handleAddIntersection,
   handleUpdateIntersection,
@@ -104,11 +104,14 @@ const applyQuotationDefaults = (items) => {
   const qlStatusItem = items.find((i) => i.key === "QL STATUS");
   if (!qlStatusItem) return;
 
-  // Preserve explicit order statuses (do not derive from QUOTATION NO)
+  // Preserve statuses chosen on purpose — ORDER, REGRET, WITHDRAW … (do not derive from QUOTATION NO)
   const status = String(qlStatusItem.value || "")
     .trim()
     .toUpperCase();
-  if (status === "ORDER" || status === "ORDER_HOLDED") return;
+  if (QL_STATUS_KEPT.includes(status)) {
+    qlStatusItem.value = status; // normalize case / spaces
+    return;
+  }
 
   const quotationNo = quotationItem?.value?.trim() || "";
   qlStatusItem.value =

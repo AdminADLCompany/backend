@@ -207,7 +207,15 @@ const bulkEntryConfigs = {
   },
 };
 
+/**
+ * Quotation List (MS/R/005) QL STATUS values a user sets on purpose. On save, any other value is
+ * re-derived from QUOTATION NO (blank → WAITING FOR QUOTE, filled → WAITING FOR ORDER); these are kept.
+ * ORDER_HOLDED is set internally while an order is being moved to the Order List.
+ */
+const QL_STATUS_KEPT = ["ORDER", "ORDER_HOLDED", "REGRET", "WITHDRAW"];
+
 module.exports = {
   sceduledLoss,
   bulkEntryConfigs,
+  QL_STATUS_KEPT,
 };
