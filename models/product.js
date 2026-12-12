@@ -32,6 +32,24 @@ const productSchema = new mongoose.Schema({
     image: {
         type: String
     },
+    // Photos shown in the product page slider (stored file paths, max 5)
+    images: {
+        type: [String],
+        default: []
+    },
+    stockStatus: {
+        type: String,
+        enum: ['in stock', 'out of stock']
+    },
+    deliveryDays: {
+        type: Number,
+        min: 0
+    },
+    rating: {
+        type: Number,
+        min: 0,
+        max: 5
+    },
     portSize: {
         type: String
     },

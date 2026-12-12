@@ -4,6 +4,10 @@ const SubCategory = require("../models/subCategory");
 
 const ErrorHandler = require("../utils/errorHandler");
 const catchAsyncErrors = require("../middleware/catchAsyncErrors");
+const storage = require("../services/storage");
+
+const MAX_IMAGES = 5;
+const STOCK_VALUES = ["in stock", "out of stock"];
 
 const STATUS_VALUES = ["waiting for order", "order confirm", "under progress", "supplied to customer"];
 const SPEC_FIELDS = [
@@ -15,6 +19,36 @@ const SPEC_FIELDS = [
 const normalizeStatus = (status) => {
   const s = String(status || "").trim().toLowerCase();
   return STATUS_VALUES.includes(s) ? s : undefined;
+};
+
+// Stock / delivery / rating from the form. A blank clears the value (null).
+// Returns { values } or { error } when something is out of range.
+const readShopFields = (body) => {
+  const values = {};
+  const isBlank = (v) => v === null || String(v).trim() === "";
+
+  if (body.stockStatus !== undefined) {
+    const s = String(body.stockStatus ?? "").trim().toLowerCase();
+    if (s && !STOCK_VALUES.includes(s)) {
+      return { error: new ErrorHandler("Stock must be In stock or Out of stock", 400) };
+    }
+    values.stockStatus = s || null;
+  }
+  if (body.deliveryDays !== undefined) {
+    const n = isBlank(body.deliveryDays) ? null : Number(body.deliveryDays);
+    if (n !== null && (!Number.isInteger(n) || n < 0)) {
+      return { error: new ErrorHandler("Delivery must be a whole number of days", 400) };
+    }
+    values.deliveryDays = n;
+  }
+  if (body.rating !== undefined) {
+    const n = isBlank(body.rating) ? null : Number(body.rating);
+    if (n !== null && !(n >= 0 && n <= 5)) {
+      return { error: new ErrorHandler("Rating must be between 0 and 5", 400) };
+    }
+    values.rating = n;
+  }
+  return { values };
 };
 
 // Keep only graph series that have data; values become numbers
@@ -91,6 +125,9 @@ exports.createProduct = catchAsyncErrors(async (req, res, next) => {
   const linkError = await checkCategoryLink(category, subCategory);
   if (linkError) return next(linkError);
 
+  const shop = readShopFields(req.body);
+  if (shop.error) return next(shop.error);
+
   const data = {
     name: String(name).trim(),
     partNo: String(partNo).trim(),
@@ -100,6 +137,10 @@ exports.createProduct = catchAsyncErrors(async (req, res, next) => {
     graph: normalizeGraph(req.body.graph),
     updatedBy: req.user._id,
   };
+  // Blank values are left unset on a new product
+  Object.entries(shop.values).forEach(([k, v]) => {
+    if (v !== null) data[k] = v;
+  });
   SPEC_FIELDS.forEach((k) => {
     if (req.body[k] !== undefined && req.body[k] !== null && String(req.body[k]).trim() !== "") {
       data[k] = req.body[k];
@@ -135,6 +176,17 @@ exports.updateProduct = catchAsyncErrors(async (req, res, next) => {
   }
   if (updates.status !== undefined) updates.status = normalizeStatus(updates.status);
   if (updates.graph !== undefined) updates.graph = normalizeGraph(updates.graph);
+  const shop = readShopFields(req.body);
+  if (shop.error) return next(shop.error);
+  Object.assign(updates, shop.values);
+  // `images` here can only remove / reorder saved photos; new ones go through addProductImages
+  if (updates.images !== undefined) {
+    const saved = await Product.findById(req.params.id).select("image images").lean();
+    if (!saved) return next(new ErrorHandler("Product not found", 404));
+    const known = new Set([...(saved.images || []), saved.image].filter(Boolean));
+    updates.images = (Array.isArray(updates.images) ? updates.images : []).filter((url) => known.has(url));
+    updates.image = ""; // the old single photo now lives in `images`
+  }
   // Moving a product: both ids must be given and must match
   if (updates.category !== undefined || updates.subCategory !== undefined) {
     const current = await Product.findById(req.params.id).lean();
@@ -162,6 +214,37 @@ exports.updateProduct = catchAsyncErrors(async (req, res, next) => {
     data: product,
   });
 });
+
+// POST /product/images/:id — multipart, field "images" (adds to the saved photos)
+exports.addProductImages = catchAsyncErrors(async (req, res, next) => {
+  const files = req.files || [];
+  if (!files.length) return next(new ErrorHandler("Please choose at least one image", 400));
+  if (files.some((f) => !String(f.mimetype).startsWith("image/"))) {
+    return next(new ErrorHandler("Product photos must be JPG or PNG images", 400));
+  }
+
+  const product = await Product.findById(req.params.id);
+  if (!product) return next(new ErrorHandler("Product not found", 404));
+  if ((product.images || []).length + files.length > MAX_IMAGES) {
+    return next(new ErrorHandler(`A product can have up to ${MAX_IMAGES} images`, 400));
+  }
+
+  for (const file of files) {
+    product.images.push(await storage.saveFile(file));
+  }
+  product.updatedBy = req.user._id;
+  product.updatedAt = Date.now();
+  await product.save();
+  await product.populate([
+    { path: "category", select: "name" },
+    { path: "subCategory", select: "name" },
+    { path: "updatedBy", select: "name email" },
+  ]);
+
+  res.status(200).json({ success: true, data: product });
+});
+
+exports.MAX_IMAGES = MAX_IMAGES;
 
 exports.deleteProduct = catchAsyncErrors(async (req, res, next) => {
   const product = await Product.findByIdAndDelete(req.params.id);
