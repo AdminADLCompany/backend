@@ -74,6 +74,7 @@ const {
   getQualityDepartmentDashboard,
   getHrDepartmentDashboard,
   getManufacturingDepartmentDashboard,
+  getMaintenanceDepartmentDashboard,
 } = require("../controllers/processController");
 
 const {
@@ -124,6 +125,7 @@ router.route('/store/dashboard').get(isAuthenticatedUser, getStoreDashboard);
 router.route('/quality/dashboard').get(isAuthenticatedUser, getQualityDepartmentDashboard);
 router.route('/hr/dashboard').get(isAuthenticatedUser, getHrDepartmentDashboard);
 router.route('/manufacturing/dashboard').get(isAuthenticatedUser, getManufacturingDepartmentDashboard);
+router.route('/maintenance/dashboard').get(isAuthenticatedUser, getMaintenanceDepartmentDashboard);
 router.route('/store/stock-search').get(isAuthenticatedUser, searchStoreStock);
 router.route('/design/npdRegister').get(getNPDDashboardDetails);
 router.route('/design/productsDashboard').get(getProductDashboard);

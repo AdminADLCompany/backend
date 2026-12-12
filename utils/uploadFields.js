@@ -20,6 +20,7 @@ const UPLOAD_FIELDS = [
   "T-REPORT",
   "MASTER PIECE UPLOAD",
   "REPORT ATTACHMENT",
+  "REPORT",
 ];
 
 /** multer .fields() config: one file per column */

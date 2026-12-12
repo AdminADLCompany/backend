@@ -3629,6 +3629,84 @@ exports.getManufacturingDepartmentDashboard = catchAsyncErrors(async (req, res, 
   });
 });
 
+// Maintenance Department Dashboard (single call)
+// GET /maintenance/dashboard?kwhGroupBy=day|month|year&kwhStart=<epoch>&kwhEnd=<epoch>
+//   machines   — number of machines in Machine List (MN/R/001)
+//   pm         — Preventive Maintenance (MN/R/003) rows with STATUS OPEN whose PLAN date has been reached
+//   kwh        — KWH Monitoring (MN/R/005): average KWH/DAY per day / month / year + overall average
+exports.getMaintenanceDepartmentDashboard = catchAsyncErrors(async (req, res, next) => {
+  const q = req.query || {};
+  const kwhGroupBy = ["day", "month", "year"].includes(q.kwhGroupBy) ? q.kwhGroupBy : "month";
+  const kwhRange = { start: toEpoch(q.kwhStart), end: toEpoch(q.kwhEnd) };
+  const processes = await Process.find({ processId: { $in: ["MN/R/001", "MN/R/003", "MN/R/005"] } })
+    .select("processId data")
+    .lean();
+  const byId = Object.fromEntries(processes.map((p) => [p.processId, p]));
+  const rowsOf = (id) => byId[id]?.data || [];
+  const norm = (v) => String(v ?? "").replace(/\s+/g, " ").trim().toUpperCase();
+  const num = (v) => {
+    const n = parseFloat(String(v ?? "").replace(/,/g, ""));
+    return Number.isFinite(n) ? n : null;
+  };
+  const round = (n) => Number(Number(n).toFixed(2));
+
+  // 1. Number of machines: Machine List rows with a MACHINE ID or MACHINE NAME (same machine counted once)
+  const machineKeys = new Set();
+  rowsOf("MN/R/001").forEach((row) => {
+    const key = norm(designVal(row.items, ["MACHINE ID"])) || norm(designVal(row.items, ["MACHINE NAME"]));
+    if (key) machineKeys.add(key);
+  });
+
+  // 2. PM schedule due: STATUS = OPEN and PLAN date is today or earlier
+  const today = startOfDay(Date.now());
+  const pmRows = [];
+  rowsOf("MN/R/003").forEach((row) => {
+    if (norm(designVal(row.items, ["STATUS"])) !== "OPEN") return;
+    const plan = toEpoch(designVal(row.items, ["PLAN"]));
+    if (plan === null || startOfDay(plan) > today) return;
+    pmRows.push({
+      _id: row._id,
+      machineId: String(designVal(row.items, ["MACHINE ID"]) || "").trim(),
+      machineName: String(designVal(row.items, ["MACHINE NAME"]) || "").trim(),
+      plan,
+      daysOverdue: Math.round((today - startOfDay(plan)) / DAY_MS),
+    });
+  });
+  pmRows.sort((a, b) => a.plan - b.plan);
+
+  // 3. KWH trend: average KWH/DAY per period, records dated in the range
+  const buckets = new Map();
+  const values = [];
+  rowsOf("MN/R/005").forEach((row) => {
+    const date = toEpoch(designVal(row.items, ["DATE"]));
+    const kwh = num(designVal(row.items, ["KWH/DAY", "KWH / DAY"]));
+    if (date === null || kwh === null || !inRange(date, kwhRange)) return;
+    values.push(kwh);
+    const { key, label } = periodOf(date, kwhGroupBy);
+    const b = buckets.get(key) || { key, period: label, total: 0, count: 0 };
+    b.total += kwh;
+    b.count += 1;
+    buckets.set(key, b);
+  });
+  const trend = [...buckets.values()]
+    .sort((a, b) => a.key.localeCompare(b.key))
+    .map((b) => ({ key: b.key, period: b.period, kwh: round(b.total / b.count), entries: b.count }));
+
+  res.status(200).json({
+    success: true,
+    data: {
+      machines: { count: machineKeys.size },
+      pm: { count: pmRows.length, rows: pmRows },
+      kwh: {
+        average: values.length ? round(values.reduce((s, n) => s + n, 0) / values.length) : null,
+        records: values.length,
+        trend,
+        groupBy: kwhGroupBy,
+      },
+    },
+  });
+});
+
 // Store Department Dashboard
 const stockRowView = (row) => {
   const items = row.items || [];

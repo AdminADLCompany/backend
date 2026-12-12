@@ -1089,6 +1089,45 @@ async function backfillEmployeeStatus() {
   console.log(filled ? `  set STATUS on ${filled} employee(s)` : "  nothing to fill");
 }
 
+/**
+ * Preventive Maintenance: STATUS is now a dropdown (OPEN / CLOSED). Normalize values typed before:
+ * "open", " Open " → OPEN; "close", "Closed" → CLOSED. Anything else is left as typed and listed.
+ */
+async function normalizePmStatus() {
+  const pm = await Process.findOne({ processId: "MN/R/003" });
+  if (!pm) return;
+  console.log("\n→ MN/R/003 Preventive Maintenance — normalize STATUS to OPEN / CLOSED");
+  const MAP = { OPEN: "OPEN", CLOSE: "CLOSED", CLOSED: "CLOSED" };
+  let changed = 0;
+  const unknown = new Map();
+  for (const row of pm.data || []) {
+    const item = (row.items || []).find((i) => String(i.key).trim().toUpperCase() === "STATUS");
+    if (!item) continue;
+    const raw = String(item.value ?? "").trim();
+    if (!raw) continue;
+    const mapped = MAP[raw.replace(/\s+/g, " ").toUpperCase()];
+    if (!mapped) {
+      unknown.set(raw, (unknown.get(raw) || 0) + 1);
+      continue;
+    }
+    if (item.value !== mapped || item.process !== "select") {
+      item.value = mapped;
+      item.process = "select";
+      changed += 1;
+    }
+  }
+  if (changed) {
+    pm.markModified("data");
+    await pm.save();
+  }
+  console.log(changed ? `  normalized ${changed} row(s)` : "  nothing to normalize");
+  if (unknown.size) {
+    console.log(
+      `  left as typed (choose OPEN or CLOSED by hand): ${[...unknown].map(([v, n]) => `"${v}" ×${n}`).join(", ")}`,
+    );
+  }
+}
+
 async function main() {
   if (!dbUri) {
     throw new Error("DB_LOCAL_URI is not set in config/config.env");
@@ -1166,6 +1205,7 @@ async function main() {
   );
 
   await backfillEmployeeStatus();
+  await normalizePmStatus();
   await backfillProtoIdentity();
   await backfillBreakIdentity();
   await backfillRejectionMachine();
